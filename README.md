@@ -77,6 +77,31 @@ This matches `transformers.AutoTokenizer` token-for-token across byte-level mode
 and OpenAI Whisper models (`whisper-tiny` through `whisper-large-v3-turbo`,
 `distil-whisper`, and legacy `vocab.json`+`merges.txt` checkpoints).
 
+### vLLM & `transformers` zero-code-change integration
+
+tuetoken ships a `vllm.general_plugins` entry point, so vanilla upstream vLLM
+discovers it automatically after `pip install tuetoken` — no vLLM fork needed:
+
+```bash
+# Option 1: explicit tokenizer mode
+vllm serve Qwen/Qwen3-8B --tokenizer-mode tuetoken
+
+# Option 2: process-global patch (covers all HF-backed modes + DecodeStream)
+VLLM_USE_TUETOKEN=1 vllm serve Qwen/Qwen3-8B
+```
+
+For HF `transformers`, SGLang, or custom inference servers, call `patch_transformers()`
+once at startup to accelerate `encode`, `__call__`, `decode`, `batch_decode`, and
+`tokenizers.decoders.DecodeStream` (failing closed to stock HF on unsupported models):
+
+```python
+import tuetoken
+tuetoken.patch_transformers()
+
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")  # accelerated by tuetoken
+```
+
 ### Whisper ASR tokenization
 
 Whisper models ship 1,609 `<|...|>` added tokens (languages, tasks, and 1,501

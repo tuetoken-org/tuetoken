@@ -23,6 +23,12 @@ Two entry points:
 """
 from ._core import DecodeStream, Tokenizer, __version__
 from ._auto import AutoTokenizer
+from ._patch import (
+    attach_tuetoken,
+    is_transformers_patched,
+    patch_transformers,
+    unpatch_transformers,
+)
 
 try:
     # The buffer/array APIs (encode_ordinary_to_buffer, encode_batch, ...) hand
@@ -32,4 +38,13 @@ try:
 except ImportError:  # numpy is optional; only those APIs need it
     pass
 
-__all__ = ["Tokenizer", "AutoTokenizer", "DecodeStream", "__version__"]
+__all__ = [
+    "Tokenizer",
+    "AutoTokenizer",
+    "DecodeStream",
+    "patch_transformers",
+    "unpatch_transformers",
+    "is_transformers_patched",
+    "attach_tuetoken",
+    "__version__",
+]

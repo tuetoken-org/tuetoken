@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tuetoken"
-version = "0.1.10"
+version = "0.1.11"
 description = "The fastest BPE tokenizer for modern LLMs (4.5 GB/s cold, up to 9.0 GB/s warm). Drop-in for transformers.AutoTokenizer, 2.5-24x faster than gigatoken, byte-exact, never quadratic."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -37,6 +37,9 @@ Issues = "https://github.com/tuetoken-org/tuetoken/issues"
 hub = ["huggingface_hub"]   # for Tokenizer/AutoTokenizer.from_pretrained(repo_id)
 auto = ["huggingface_hub", "jinja2", "numpy"]  # full AutoTokenizer (chat templates, return_tensors)
 test = ["tiktoken", "tokenizers", "numpy", "huggingface_hub", "transformers", "jinja2"]
+
+[project.entry-points."vllm.general_plugins"]
+tuetoken = "tuetoken._vllm:register"
 
 [tool.maturin]
 # Mixed layout: the compiled core is `tuetoken._core`; the Python package

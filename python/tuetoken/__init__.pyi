@@ -450,4 +450,30 @@ class AutoTokenizer:
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
 
+def patch_transformers() -> bool:
+    """Process-globally and idempotently patch HuggingFace ``transformers`` fast
+    tokenizers and ``tokenizers.decoders.DecodeStream`` to use ``tuetoken``.
+
+    Returns ``True`` if applied on this call, or ``False`` if already active.
+    """
+
+def unpatch_transformers() -> bool:
+    """Restore original ``transformers`` fast tokenizers and ``DecodeStream``.
+
+    Returns ``True`` if removed on this call, or ``False`` if not active.
+    """
+
+def is_transformers_patched() -> bool:
+    """Return ``True`` if :func:`patch_transformers` is currently active."""
+
+def attach_tuetoken(
+    hf_tok: Any,
+    *,
+    orig_encode: Any = ...,
+    orig_decode: Any = ...,
+    force_serialize: bool = ...,
+) -> bool:
+    """Attach a ``tuetoken.AutoTokenizer`` backend to an existing HF fast
+    tokenizer instance after verifying byte-exact parity."""
+
 __all__: list[str]
