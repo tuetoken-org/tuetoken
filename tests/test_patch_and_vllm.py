@@ -192,27 +192,38 @@ def test_add_special_tokens_refreshes_backend():
 
 
 def test_copy_and_deepcopy_keep_tuetoken_working():
+    import pickle
+
     model_dir = _find_cached_model_dir("*Qwen2.5*") or _find_cached_model_dir("*SmolLM2*")
     if model_dir is None:
         pytest.skip("No cached BPE model found")
 
+    ref = HFAutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     patch_transformers()
     tok = HFAutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     assert tok._tue_auto is not None
 
     shallow = copy.copy(tok)
     deep = copy.deepcopy(tok)
+    unpickled_auto = pickle.loads(pickle.dumps(tok._tue_auto))
 
-    text = "Testing copy and deepcopy for vLLM TokenizerPool 🚀"
-    expected = tok.encode(text)
-    assert shallow.encode(text) == expected
-    assert deep.encode(text) == expected
+    # Include special tokens (<|im_start|>, eos_token) to verify deepcopy/pickle
+    # preserves the Rust special-token table (used by vLLM's TokenizerPool).
+    eos = ref.eos_token or ""
+    text = f"{eos}Testing copy and deepcopy for vLLM TokenizerPool 🚀{eos}"
+    expected = ref.encode(text, add_special_tokens=False)
+    assert tok.encode(text, add_special_tokens=False) == expected
+    assert shallow.encode(text, add_special_tokens=False) == expected
+    assert deep.encode(text, add_special_tokens=False) == expected
+    assert unpickled_auto.encode(text, add_special_tokens=False) == expected
 
     # Deep-copied tokenizer's `_tokenizer` should also work with DecodeStream
+    plain_text = "Testing copy and deepcopy for vLLM TokenizerPool 🚀"
+    plain_ids = ref.encode(plain_text, add_special_tokens=False)
     ds = tokenizers.decoders.DecodeStream(skip_special_tokens=True)
-    out = ds.step(deep._tokenizer, expected)
+    out = ds.step(deep._tokenizer, plain_ids)
     assert ds._tue_stream is not None
-    assert out == text
+    assert out == plain_text
 
 
 def test_unsupported_wordpiece_fails_closed_cleanly():

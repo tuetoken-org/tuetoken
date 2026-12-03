@@ -106,6 +106,7 @@ class AutoTokenizer:
                 "tuetoken cannot reproduce this tokenizer"
             )
         scheme = _scheme_map[self._prepend_scheme]
+        self._special_scheme = scheme
         self._core.set_special_tokens(
             [a["content"] for a in self._added],
             [int(a["id"]) for a in self._added],
@@ -121,6 +122,8 @@ class AutoTokenizer:
         self.task = task
         self.predict_timestamps = bool(predict_timestamps) if predict_timestamps is not None else False
         self._whisper_ts_begin = None
+        self._whisper_sop = None
+        self._whisper_sot = None
         if self._is_whisper:
             ts0 = self._added_content_to_id.get("<|0.00|>")
             if ts0 is None and self._special_ids:
@@ -129,6 +132,8 @@ class AutoTokenizer:
                 self._whisper_ts_begin = int(ts0)
                 sop = int(self._added_content_to_id.get("<|startofprev|>", 0xFFFF_FFFF))
                 sot = int(self._added_content_to_id.get("<|startoftranscript|>", 0xFFFF_FFFF))
+                self._whisper_sop = sop
+                self._whisper_sot = sot
                 self._core.set_whisper_decode(self._whisper_ts_begin, sop, sot)
             if language is not None or task is not None or predict_timestamps is not None:
                 self.set_prefix_tokens(language=language, task=task, predict_timestamps=predict_timestamps)
@@ -1233,6 +1238,60 @@ class AutoTokenizer:
         if return_dict:
             return _ChatDict(out)
         return out["input_ids"]
+
+    def _restore_core_state(self):
+        """Re-register special tokens and Whisper decode markers on `self._core`
+        after unpickling (the Rust `_Core` reconstructs from tokenizer.json only)."""
+        scheme = getattr(self, "_special_scheme", None)
+        if scheme is None:
+            scheme = {"none": 0, "always": 1, "first": 2, "never": 3}.get(
+                getattr(self, "_prepend_scheme", "none"), 0
+            )
+            self._special_scheme = scheme
+        self._core.set_special_tokens(
+            [a["content"] for a in self._added],
+            [int(a["id"]) for a in self._added],
+            [bool(a.get("lstrip", False)) for a in self._added],
+            [bool(a.get("rstrip", False)) for a in self._added],
+            scheme,
+        )
+        if getattr(self, "_is_whisper", False) and self._whisper_ts_begin is not None:
+            sop = getattr(self, "_whisper_sop", None)
+            sot = getattr(self, "_whisper_sot", None)
+            if sop is None:
+                sop = int(self._added_content_to_id.get("<|startofprev|>", 0xFFFF_FFFF))
+            if sot is None:
+                sot = int(self._added_content_to_id.get("<|startoftranscript|>", 0xFFFF_FFFF))
+            self._core.set_whisper_decode(self._whisper_ts_begin, sop, sot)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # Drop non-pickleable / reconstructible template caches
+        state.pop("_jinja_env", None)
+        state.pop("_jinja_cache", None)
+        state.pop("_fast_chat_cache", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._restore_core_state()
+
+    def __deepcopy__(self, memo):
+        import copy as _copy
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        for k, v in self.__dict__.items():
+            if k == "_core":
+                # The Rust core is lock-free and thread-safe; sharing it keeps
+                # special-token state + warm chunk cache intact and avoids
+                # duplicating memory across vLLM TokenizerPool copies.
+                clone.__dict__[k] = v
+            elif k in ("_jinja_env", "_jinja_cache", "_fast_chat_cache"):
+                continue
+            else:
+                clone.__dict__[k] = _copy.deepcopy(v, memo)
+        return clone
 
     def __repr__(self):
         return f"AutoTokenizer(vocab_size={self.vocab_size}, core={self._core!r})"

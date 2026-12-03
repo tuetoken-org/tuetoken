@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tuetoken"
-version = "0.1.11"
+version = "0.1.12"
 description = "The fastest BPE tokenizer for modern LLMs (4.5 GB/s cold, up to 9.0 GB/s warm). Drop-in for transformers.AutoTokenizer, 2.5-24x faster than gigatoken, byte-exact, never quadratic."
 readme = "README.md"
 requires-python = ">=3.8"
