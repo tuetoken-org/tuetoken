@@ -1369,6 +1369,35 @@ struct CharFold {
 /// number of symbols saved (0 = nothing folded; the caller then keeps its
 /// byte-level fast path). Invalid
 /// or overlong sequences never fold: the codepoint is range-checked first.
+/// Any byte >= 0x80. Overlapping word loads (no byte loop): this runs on
+/// every BPE miss, where a byte-by-byte scan cost ~3-7% of cold English.
+#[inline(always)]
+fn has_non_ascii(c: &[u8]) -> bool {
+    const H: u64 = 0x8080_8080_8080_8080;
+    let n = c.len();
+    let p = c.as_ptr();
+    // SAFETY: every load below lies within c[0..n].
+    unsafe {
+        if n >= 8 {
+            let mut acc = (p.add(n - 8) as *const u64).read_unaligned();
+            let mut i = 0;
+            while i + 8 < n {
+                acc |= (p.add(i) as *const u64).read_unaligned();
+                i += 8;
+            }
+            acc & H != 0
+        } else if n >= 4 {
+            let a = (p as *const u32).read_unaligned() | (p.add(n - 4) as *const u32).read_unaligned();
+            a & 0x8080_8080 != 0
+        } else if n >= 2 {
+            let a = (p as *const u16).read_unaligned() | *p.add(n - 1) as u16;
+            a & 0x8080 != 0
+        } else {
+            n == 1 && *p >= 0x80
+        }
+    }
+}
+
 #[inline]
 fn fold_chunk_into(chunk: &[u8], fold: &CharFold, singleton: &[i32; 256], out: &mut Vec<u32>) -> usize {
     #[inline(always)]
@@ -3914,6 +3943,19 @@ impl Tokenizer {
             .as_ref()
     }
 
+    /// Merge `chunk` with its foldable characters as single symbols, if the
+    /// fold table is in use and saves anything; false leaves `s.out` as it was.
+    /// Out of line, so the plain miss path in `process_chunk_impl` stays small.
+    #[inline(never)]
+    fn try_fold(&self, chunk: &[u8], s: &mut Scratch) -> bool {
+        let Some(ft) = self.fold_table(s) else { return false };
+        if fold_chunk_into(chunk, ft, &self.singleton, &mut s.chunk) == 0 {
+            return false;
+        }
+        self.finish_chunk(s, Merge::Auto);
+        true
+    }
+
     /// Character folding (exact for ANY merge table, monotonic or not).
     ///
     /// For a 2/3-byte UTF-8 character `C` whose byte singletons BPE-merge (alone)
@@ -4287,14 +4329,8 @@ impl Tokenizer {
         // Character folding: a chunk with foldable multi-byte characters enters
         // BPE with each of them as one symbol (2-3x fewer symbols for CJK). On
         // English/Cyrillic it measured neutral, on Chinese +45-76% cold 1-thread.
-        if mode == Merge::Auto && chunk.iter().any(|&b| b >= 0xC2) {
-            if let Some(ft) = self.fold_table(s) {
-                let saved = fold_chunk_into(chunk, ft, &self.singleton, &mut s.chunk);
-                if saved > 0 {
-                    self.finish_chunk(s, mode);
-                    return;
-                }
-            }
+        if mode == Merge::Auto && has_non_ascii(chunk) && self.try_fold(chunk, s) {
+            return;
         }
         if self.byte_fast && mode != Merge::Stream && chunk.len() <= 64 {
             bpe::merge_bytes_into(chunk, &self.singleton_u32, &self.map, &mut s.out);
@@ -12835,6 +12871,31 @@ mod long_merge_tests {
                 assert!(dt.as_millis() < 500, "{path}: inverted triple {ids:?} x{reps} took {dt:?}");
             }
             eprintln!("{path}: {iters} long pieces + {} rank-inverted periodic pieces exact", trip.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_tests {
+    #[test]
+    fn has_non_ascii_matches_scan() {
+        let mut buf = [b'a'; 40];
+        for n in 0..40 {
+            assert!(!super::has_non_ascii(&buf[..n]), "ascii n={n}");
+            for pos in 0..n {
+                for hi in [0x80u8, 0xC2, 0xFF] {
+                    buf[pos] = hi;
+                    assert!(super::has_non_ascii(&buf[..n]), "n={n} pos={pos}");
+                    // a high byte just outside the slice must not count
+                    assert!(!super::has_non_ascii(&buf[pos + 1..n]) || buf[pos + 1..n].iter().any(|&b| b >= 0x80));
+                    buf[pos] = b'a';
+                }
+            }
+            if n < 40 {
+                buf[n] = 0xFF;
+                assert!(!super::has_non_ascii(&buf[..n]), "past-end byte counted n={n}");
+                buf[n] = b'a';
+            }
         }
     }
 }
