@@ -1184,6 +1184,75 @@ enum Merge {
     Scan,
 }
 
+/// Character-fold table: codepoint (< 0x10000) -> `token | mask_id << 32`
+/// (`u64::MAX` = never folds), plus the per-character neighbour masks
+/// `[left last-bytes (4 words), right first-bytes (4 words)]` that forbid it.
+struct CharFold {
+    table: Box<[u64]>,
+    masks: Box<[[u64; 8]]>,
+}
+
+/// Fill `out` with `chunk`'s initial BPE symbols, folding each 2/3-byte UTF-8
+/// character to one token where `Tokenizer::build_char_fold` proves it exact
+/// for the neighbouring bytes, every other byte to its singleton. Returns the
+/// number of symbols saved (0 = nothing folded; the caller then keeps its
+/// byte-level fast path). Invalid
+/// or overlong sequences never fold: the codepoint is range-checked first.
+#[inline]
+fn fold_chunk_into(chunk: &[u8], fold: &CharFold, singleton: &[i32; 256], out: &mut Vec<u32>) -> usize {
+    #[inline(always)]
+    fn bit(m: &[u64; 8], word: usize, b: u8) -> bool {
+        (m[word + (b >> 6) as usize] >> (b & 63)) & 1 != 0
+    }
+    out.clear();
+    out.reserve(chunk.len());
+    let n = chunk.len();
+    let mut saved = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let b0 = chunk[i];
+        if b0 >= 0xC2 && b0 < 0xF0 {
+            let k = if b0 < 0xE0 { 2 } else { 3 };
+            if i + k <= n
+                && (chunk[i + 1] & 0xC0) == 0x80
+                && (k == 2 || (chunk[i + 2] & 0xC0) == 0x80)
+            {
+                let cp = if k == 2 {
+                    (((b0 & 0x1F) as u32) << 6) | (chunk[i + 1] & 0x3F) as u32
+                } else {
+                    (((b0 & 0x0F) as u32) << 12)
+                        | (((chunk[i + 1] & 0x3F) as u32) << 6)
+                        | (chunk[i + 2] & 0x3F) as u32
+                };
+                if k == 2 || (cp >= 0x800 && !(0xD800..0xE000).contains(&cp)) {
+                    let e = fold.table[cp as usize];
+                    if e != u64::MAX {
+                        let m = &fold.masks[(e >> 32) as usize];
+                        // A neighbour byte with no singleton is dropped by BPE, which
+                        // makes the byte BEYOND it the real neighbour: never fold there.
+                        let left_ok = i == 0
+                            || (!bit(m, 0, chunk[i - 1]) && singleton[chunk[i - 1] as usize] >= 0);
+                        let right_ok = i + k == n
+                            || (!bit(m, 4, chunk[i + k]) && singleton[chunk[i + k] as usize] >= 0);
+                        if left_ok && right_ok {
+                            out.push(e as u32);
+                            saved += k - 1;
+                            i += k;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let t = singleton[b0 as usize];
+        if t >= 0 {
+            out.push(t as u32);
+        }
+        i += 1;
+    }
+    saved
+}
+
 #[pyclass(module = "tuetoken")]
 struct Tokenizer {
     kind: Pretok,
@@ -1197,6 +1266,12 @@ struct Tokenizer {
     map: bpe::MergeMap,
     raw_merges: Vec<(u32, u32, u32)>,
     stream: OnceLock<bpe::StreamTables>,
+    /// Lazily built character-fold table (codepoint < 0x10000 -> token id, or
+    /// u32::MAX): a 2/3-byte UTF-8 character whose bytes provably merge into one
+    /// token before any byte can merge across its boundary enters BPE as that one
+    /// symbol instead of 2-3 bytes (exact; see `build_char_fold`). `None` inside
+    /// when the vocab is not eligible or nothing folds.
+    char_fold: OnceLock<Option<CharFold>>,
     // Decode: all token bytes in ONE contiguous arena (cache-friendly), indexed
     // by (offset, len) per token id — instead of a Vec<Vec<u8>> of scattered
     // heap allocations. Matches the C engine's vocab arena.
@@ -1564,6 +1639,8 @@ struct Scratch {
     pipe: pretok_pipe::PipeScratch,
     cjk_cur: Vec<(usize, usize)>,
     cjk_nxt: Vec<(usize, usize)>,
+    // non-ASCII BPE misses seen before the character-fold table is built
+    fold_seen: u32,
 }
 
 thread_local! {
@@ -3615,6 +3692,306 @@ impl Tokenizer {
         }
     }
 
+    /// The character-fold table (see `build_char_fold`). Built once this thread
+    /// has seen `FOLD_AFTER` non-ASCII BPE misses, so mostly-ASCII text with an
+    /// occasional accent never pays the ~1 ms build; until then (and for
+    /// ineligible vocabs) returns None and the caller merges bytes, which gives
+    /// the same ids.
+    #[inline]
+    fn fold_table(&self, s: &mut Scratch) -> Option<&CharFold> {
+        const FOLD_AFTER: u32 = 16;
+        if self.byte_fallback || self.singleton_eow.is_some() || !self.is_byte_level {
+            return None;
+        }
+        if let Some(f) = self.char_fold.get() {
+            return f.as_ref();
+        }
+        s.fold_seen += 1;
+        if s.fold_seen < FOLD_AFTER {
+            return None;
+        }
+        self.char_fold
+            .get_or_init(|| {
+                if std::env::var_os("TUETOKEN_NO_FOLD").is_some() {
+                    None
+                } else {
+                    self.build_char_fold()
+                }
+            })
+            .as_ref()
+    }
+
+    /// Character folding (exact for ANY merge table, monotonic or not).
+    ///
+    /// For a 2/3-byte UTF-8 character `C` whose byte singletons BPE-merge (alone)
+    /// into ONE token `T`, let `R` be the highest rank among C's internal merges.
+    /// While `C` is unfinished it always has an internal pair of rank `<= R`
+    /// pending, so a merge joining one of its pieces to a neighbour can only fire
+    /// first if its rank is `<= R` ("dangerous"); likewise a merge involving `T`.
+    /// Folding `C` to `T` at one position is exact when no dangerous neighbour can
+    /// exist there: every left neighbour `X` of a dangerous `(X, piece|T)` merge must
+    /// end with the byte just before `C`, every right neighbour `Y` of a dangerous
+    /// `(piece|T, Y)` merge must start with the byte just after it. We keep, per
+    /// character, the set of such last bytes (`left`) and first bytes (`right`) and
+    /// fold only where the actual neighbouring bytes are outside them (a chunk edge
+    /// has no neighbour). Then both runs apply the same merges outside `C`, `C`
+    /// completes to `T` before anything can touch it, and they emit the same ids.
+    fn build_char_fold(&self) -> Option<CharFold> {
+        if self.raw_merges.is_empty() {
+            return None;
+        }
+        // The proof indexes merges by rank: require MergeMap ranks == raw_merges order.
+        let rank_ok = |r: u32, a: u32, b: u32| -> bool {
+            self.raw_merges
+                .get(r as usize)
+                .map_or(false, |&(x, y, t)| x == a && y == b && t == self.map.target(r))
+        };
+        // Phase 1: every character that merges alone into one token T, with its
+        // highest internal rank R and its boundary pieces (+T itself).
+        struct Cand {
+            cp: u32,
+            tok: u32,
+            r_max: u32,
+            left: [u32; 3],  // right-hand side of a dangerous (X, piece) merge
+            right: [u32; 3], // left-hand side of a dangerous (piece, Y) merge
+        }
+        let mut cands: Vec<Cand> = Vec::new();
+        // Only a character whose bytes ARE a vocab token can merge into one token:
+        // enumerate the 2/3-byte single-character tokens instead of all codepoints.
+        let mut seen = vec![0u64; 0x10000 / 64];
+        let mut cps: Vec<u32> = Vec::new();
+        for &(off, len) in &self.byte_span {
+            if len != 2 && len != 3 {
+                continue;
+            }
+            let tb = &self.byte_arena[off as usize..(off + len) as usize];
+            let Ok(st) = std::str::from_utf8(tb) else { continue };
+            let mut it = st.chars();
+            let (Some(ch), None) = (it.next(), it.next()) else { continue };
+            let cp = ch as u32;
+            if cp < 0x80 || cp >= 0x10000 || (seen[(cp >> 6) as usize] >> (cp & 63)) & 1 != 0 {
+                continue;
+            }
+            seen[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+            cps.push(cp);
+        }
+        let mut buf = [0u8; 4];
+        for cp in cps {
+            let Some(ch) = char::from_u32(cp) else { continue };
+            let bytes = ch.encode_utf8(&mut buf).as_bytes();
+            let mut t = [0u32; 3];
+            let mut ok = true;
+            for (i, &b) in bytes.iter().enumerate() {
+                let s = self.singleton[b as usize];
+                if s < 0 {
+                    ok = false;
+                    break;
+                }
+                t[i] = s as u32;
+            }
+            if !ok {
+                continue;
+            }
+            let c = if bytes.len() == 2 {
+                let r = self.map.lookup_rank(t[0], t[1]);
+                if r == u32::MAX {
+                    continue;
+                }
+                if !rank_ok(r, t[0], t[1]) {
+                    return None;
+                }
+                let tok = self.map.target(r);
+                Cand { cp, tok, r_max: r, left: [t[0], tok, tok], right: [t[1], tok, tok] }
+            } else {
+                let r01 = self.map.lookup_rank(t[0], t[1]);
+                let r12 = self.map.lookup_rank(t[1], t[2]);
+                if r01 == u32::MAX && r12 == u32::MAX {
+                    continue;
+                }
+                if r01 <= r12 {
+                    let a = self.map.target(r01);
+                    let rf = self.map.lookup_rank(a, t[2]);
+                    if rf == u32::MAX {
+                        continue;
+                    }
+                    if !rank_ok(r01, t[0], t[1]) || !rank_ok(rf, a, t[2]) {
+                        return None;
+                    }
+                    let tok = self.map.target(rf);
+                    Cand { cp, tok, r_max: r01.max(rf), left: [t[0], a, tok], right: [t[2], tok, tok] }
+                } else {
+                    let b = self.map.target(r12);
+                    let rf = self.map.lookup_rank(t[0], b);
+                    if rf == u32::MAX {
+                        continue;
+                    }
+                    if !rank_ok(r12, t[1], t[2]) || !rank_ok(rf, t[0], b) {
+                        return None;
+                    }
+                    let tok = self.map.target(rf);
+                    Cand { cp, tok, r_max: r12.max(rf), left: [t[0], tok, tok], right: [t[2], b, tok] }
+                }
+            };
+            cands.push(c);
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        // Phase 2: ONE rank-ordered pass over the merges. For each piece we need,
+        // record its cumulative neighbour-byte mask each time it grows (at most
+        // 256 records per piece): `as_right[p]` = last bytes of X in (X, p),
+        // `as_left[p]` = first bytes of Y in (p, Y).
+        let ntok = self.byte_span.len().max(self.vocab_size);
+        const NONE: u32 = u32::MAX;
+        let mut slot_r = vec![NONE; ntok]; // piece -> index into recs_r
+        let mut slot_l = vec![NONE; ntok];
+        let mut recs_r: Vec<Vec<(u32, [u64; 4])>> = Vec::new();
+        let mut recs_l: Vec<Vec<(u32, [u64; 4])>> = Vec::new();
+        // per piece: only merges up to the highest R of any character using it matter
+        let mut lim_r: Vec<u32> = Vec::new();
+        let mut lim_l: Vec<u32> = Vec::new();
+        let mut r_top = 0u32;
+        for c in &cands {
+            r_top = r_top.max(c.r_max);
+            for &p in &c.left {
+                if (p as usize) < ntok {
+                    if slot_r[p as usize] == NONE {
+                        slot_r[p as usize] = recs_r.len() as u32;
+                        recs_r.push(Vec::new());
+                        lim_r.push(0);
+                    }
+                    let si = slot_r[p as usize] as usize;
+                    lim_r[si] = lim_r[si].max(c.r_max);
+                }
+            }
+            for &p in &c.right {
+                if (p as usize) < ntok {
+                    if slot_l[p as usize] == NONE {
+                        slot_l[p as usize] = recs_l.len() as u32;
+                        recs_l.push(Vec::new());
+                        lim_l.push(0);
+                    }
+                    let si = slot_l[p as usize] as usize;
+                    lim_l[si] = lim_l[si].max(c.r_max);
+                }
+            }
+        }
+        let edge = |t: u32, last: bool| -> Option<u8> {
+            let &(off, len) = self.byte_span.get(t as usize)?;
+            if len == 0 {
+                return None;
+            }
+            Some(self.byte_arena[(off + if last { len - 1 } else { 0 }) as usize])
+        };
+        let mut cur_r = vec![[0u64; 4]; recs_r.len()];
+        let mut cur_l = vec![[0u64; 4]; recs_l.len()];
+        // L1-resident membership bitsets in front of the slot arrays.
+        let mut need_r = vec![0u64; ntok / 64 + 1];
+        let mut need_l = vec![0u64; ntok / 64 + 1];
+        for (t, &si) in slot_r.iter().enumerate() {
+            if si != NONE {
+                need_r[t >> 6] |= 1u64 << (t & 63);
+            }
+        }
+        for (t, &si) in slot_l.iter().enumerate() {
+            if si != NONE {
+                need_l[t >> 6] |= 1u64 << (t & 63);
+            }
+        }
+        let has = |bs: &[u64], t: u32| -> bool {
+            bs.get((t >> 6) as usize).map_or(false, |w| (w >> (t & 63)) & 1 != 0)
+        };
+        let n_scan = (r_top as usize + 1).min(self.raw_merges.len());
+        for (r, &(a, b, _)) in self.raw_merges[..n_scan].iter().enumerate() {
+            let r = r as u32;
+            let (hr, hl) = (has(&need_r, b), has(&need_l, a));
+            if !(hr | hl) {
+                continue;
+            }
+            if let Some(&si) = slot_r.get(b as usize).filter(|_| hr) {
+                if si != NONE && r <= lim_r[si as usize] {
+                    let si = si as usize;
+                    // an unknown neighbour byte poisons the piece (never folds)
+                    let lb = edge(a, true);
+                    let m = &mut cur_r[si];
+                    let before = *m;
+                    match lb {
+                        Some(x) => m[(x >> 6) as usize] |= 1u64 << (x & 63),
+                        None => *m = [u64::MAX; 4],
+                    }
+                    if *m != before {
+                        recs_r[si].push((r, *m));
+                    }
+                }
+            }
+            if let Some(&si) = slot_l.get(a as usize).filter(|_| hl) {
+                if si != NONE && r <= lim_l[si as usize] {
+                    let si = si as usize;
+                    let fb = edge(b, false);
+                    let m = &mut cur_l[si];
+                    let before = *m;
+                    match fb {
+                        Some(x) => m[(x >> 6) as usize] |= 1u64 << (x & 63),
+                        None => *m = [u64::MAX; 4],
+                    }
+                    if *m != before {
+                        recs_l[si].push((r, *m));
+                    }
+                }
+            }
+        }
+        // mask of all merges of rank <= r_max (last record with rank <= r_max)
+        let upto = |recs: &[(u32, [u64; 4])], r_max: u32| -> [u64; 4] {
+            let k = recs.partition_point(|&(r, _)| r <= r_max);
+            if k == 0 { [0; 4] } else { recs[k - 1].1 }
+        };
+        // Phase 3: per-character masks (deduplicated) + the table.
+        let mut masks: Vec<[u64; 8]> = Vec::new();
+        let mut mask_ix: FxHashMap<[u64; 8], u32> = FxHashMap::default();
+        let mut table = vec![u64::MAX; 0x10000].into_boxed_slice();
+        let mut folded = 0usize;
+        for c in &cands {
+            if (c.tok as usize) >= ntok {
+                continue;
+            }
+            let mut m = [0u64; 8]; // [0..4) left last-bytes, [4..8) right first-bytes
+            for &p in &c.left {
+                let x = upto(&recs_r[slot_r[p as usize] as usize], c.r_max);
+                for i in 0..4 {
+                    m[i] |= x[i];
+                }
+            }
+            for &p in &c.right {
+                let x = upto(&recs_l[slot_l[p as usize] as usize], c.r_max);
+                for i in 0..4 {
+                    m[4 + i] |= x[i];
+                }
+            }
+            if m[..4] == [u64::MAX; 4] && m[4..] == [u64::MAX; 4] {
+                continue; // can never fold anywhere
+            }
+            let id = match mask_ix.get(&m) {
+                Some(&i) => i,
+                None => {
+                    let i = masks.len() as u32;
+                    masks.push(m);
+                    mask_ix.insert(m, i);
+                    i
+                }
+            };
+            table[c.cp as usize] = (c.tok as u64) | ((id as u64) << 32);
+            folded += 1;
+        }
+        if std::env::var_os("TUETOKEN_FOLD_DEBUG").is_some() {
+            eprintln!("tuetoken: char fold: {folded} characters, {} neighbour masks", masks.len());
+        }
+        if folded == 0 {
+            None
+        } else {
+            Some(CharFold { table, masks: masks.into_boxed_slice() })
+        }
+    }
+
     /// Run BPE merges over the initial tokens in `s.chunk` into `s.out`.
     #[inline]
     fn finish_chunk(&self, s: &mut Scratch, mode: Merge) {
@@ -3710,6 +4087,18 @@ impl Tokenizer {
             {
                 if let Some(&id) = self.ignore_lookup.as_ref().unwrap().get(chunk) {
                     s.out.push(id);
+                    return;
+                }
+            }
+        }
+        // Character folding: a chunk with foldable multi-byte characters enters
+        // BPE with each of them as one symbol (2-3x fewer symbols for CJK). On
+        // English/Cyrillic it measured neutral, on Chinese +45-76% cold 1-thread.
+        if mode == Merge::Auto && chunk.iter().any(|&b| b >= 0xC2) {
+            if let Some(ft) = self.fold_table(s) {
+                let saved = fold_chunk_into(chunk, ft, &self.singleton, &mut s.chunk);
+                if saved > 0 {
+                    self.finish_chunk(s, mode);
                     return;
                 }
             }
@@ -8874,6 +9263,7 @@ impl Tokenizer {
             map,
             raw_merges: merges,
             stream: OnceLock::new(),
+            char_fold: OnceLock::new(),
             byte_arena,
             byte_span,
             c2b,
@@ -9404,6 +9794,7 @@ impl Tokenizer {
             map,
             raw_merges: merges,
             stream: OnceLock::new(),
+            char_fold: OnceLock::new(),
             byte_arena,
             byte_span,
             c2b,
@@ -11869,3 +12260,89 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod perf;
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    /// Character folding must be exact against the plain canonical byte merge for
+    /// ARBITRARY chunks (not only pre-tokenizer output): random mixes of CJK, kana,
+    /// hangul, Cyrillic, Latin-1, ASCII and raw/invalid bytes, so every fold sees
+    /// every kind of neighbour. Run with
+    /// `TUETOKEN_TOKENIZERS=a.json,b.json cargo test --release fold_exact -- --nocapture`
+    /// (`FOLD_ITERS` overrides the per-tokenizer chunk count).
+    #[test]
+    fn fold_exact_random_chunks() {
+        let Ok(paths) = std::env::var("TUETOKEN_TOKENIZERS") else {
+            eprintln!("fold_exact_random_chunks: TUETOKEN_TOKENIZERS not set, skipping");
+            return;
+        };
+        let iters: usize = std::env::var("FOLD_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+        let mut alpha: Vec<Vec<u8>> = Vec::new();
+        let mut push = |c: char| alpha.push(c.to_string().into_bytes());
+        for c in "的一是不了在人有我他这个们中来上大为和国地到以说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实".chars() { push(c); }
+        for cp in (0x4E00u32..0x9FA5).step_by(97) { push(char::from_u32(cp).unwrap()); }
+        for cp in (0x3041u32..0x30FA).step_by(3) { push(char::from_u32(cp).unwrap()); }
+        for cp in (0xAC00u32..0xD7A3).step_by(211) { push(char::from_u32(cp).unwrap()); }
+        for c in "приветмирабвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВ".chars() { push(c); }
+        for c in "éèàüöñçßøåæœ€£¥©®°±²³µ¶·¼½¾¿×÷‘’“”–—…•™←→↑↓∑√∞≈≠≤≥□■●★☆♥♪、。，！？：；（）《》「」【】".chars() { push(c); }
+        for c in " \n\t.,'\"-_abcxyzABCXYZ0123456789".chars() { push(c); }
+        for b in [0x80u8, 0xBF, 0xC3, 0xE4, 0xE6, 0xF0, 0xFF] { alpha.push(vec![b]); } // raw / invalid bytes
+        let mut rng = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for path in paths.split(',') {
+            let t = Tokenizer::new(path).unwrap();
+            if t.byte_fallback || t.singleton_eow.is_some() || !t.is_byte_level {
+                eprintln!("{path}: not eligible for folding, skipped");
+                continue;
+            }
+            let Some(fold) = t.build_char_fold() else {
+                eprintln!("{path}: nothing folds");
+                continue;
+            };
+            let mut s = Scratch::default();
+            let (mut checked, mut folded_chunks) = (0usize, 0usize);
+            let mut chunk: Vec<u8> = Vec::new();
+            for _ in 0..iters {
+                chunk.clear();
+                let n = 1 + (next() % 48) as usize;
+                // mostly one script per chunk (like real text), sometimes mixed
+                let mixed = next() % 4 == 0;
+                let base = (next() % alpha.len() as u64) as usize;
+                for _ in 0..n {
+                    let i = if mixed || next() % 8 == 0 {
+                        (next() % alpha.len() as u64) as usize
+                    } else {
+                        (base + (next() % 40) as usize) % alpha.len()
+                    };
+                    chunk.extend_from_slice(&alpha[i]);
+                }
+                // reference: every byte as its singleton, canonical heap merge
+                let mut want: Vec<u32> = chunk
+                    .iter()
+                    .filter_map(|&b| (t.singleton[b as usize] >= 0).then(|| t.singleton[b as usize] as u32))
+                    .collect();
+                bpe::merge_canonical(&mut want, &t.map, &mut s.canon);
+                // folded
+                let saved = fold_chunk_into(&chunk, &fold, &t.singleton, &mut s.chunk);
+                if saved > 0 {
+                    folded_chunks += 1;
+                }
+                s.out.clear();
+                t.finish_chunk(&mut s, Merge::Auto);
+                assert_eq!(
+                    s.out, want,
+                    "{path}: fold mismatch on chunk {:?} ({:?})",
+                    String::from_utf8_lossy(&chunk), chunk
+                );
+                checked += 1;
+            }
+            eprintln!("{path}: {checked} chunks exact ({folded_chunks} had folds)");
+        }
+    }
+}
