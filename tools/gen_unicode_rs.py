@@ -2,10 +2,22 @@
 """Generate src/unicode_tables.rs — sorted Unicode property ranges (full range,
 BMP + astral) for L, N, M, Lu, Ll. Mirrors the C version's classification so the
 Rust pre-tokenizer is byte-for-byte parity with tuetoken (and HF/tiktoken).
-Run: python tools/gen_unicode_rs.py
+Run: python3.14 tools/gen_unicode_rs.py
+
+The tables must match the Unicode version of the reference regex engines:
+HF tokenizers (Oniguruma) and tiktoken / fancy-regex (regex-syntax 0.8) both
+implement Unicode 16.0, which is Python 3.14's `unicodedata`. Older Pythons
+(3.12 = 15.0) silently produce stale tables, so the version is checked.
 """
 import sys
 import unicodedata
+
+REQUIRED_UNICODE = "16.0.0"
+if unicodedata.unidata_version != REQUIRED_UNICODE:
+    sys.exit(
+        f"unicodedata is Unicode {unicodedata.unidata_version}; need {REQUIRED_UNICODE} "
+        "(run with Python 3.14, or bump REQUIRED_UNICODE together with the reference engines)"
+    )
 
 LETTER = {"Lu", "Ll", "Lt", "Lm", "Lo"}
 NUMBER = {"Nd", "Nl", "No"}
