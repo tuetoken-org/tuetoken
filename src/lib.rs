@@ -207,8 +207,9 @@ mod immortal_ints {
         (*word(p) as u32 as i32) < 0 // CPython's _Py_IsImmortal on 64-bit GIL builds
     }
 
+    static STATE: AtomicU8 = AtomicU8::new(0); // 0 unchecked, 1 no, 2 yes
+
     fn supported() -> bool {
-        static STATE: AtomicU8 = AtomicU8::new(0); // 0 unchecked, 1 no, 2 yes
         let s = STATE.load(Ordering::Relaxed);
         if s != 0 {
             return s == 2;
@@ -295,12 +296,17 @@ mod immortal_ints {
         }
     }
 
-    /// Whether every int in a token-id table is immortal. A table is built
+    /// Whether every int in a token-id table is immortal (false unless the
+    /// pool's probe passed on this interpreter). A table is built
     /// whole either from the pool (all immortal) or from fresh ints (mortal,
     /// except the interpreter's small ints); its last entry tells which, and
     /// when even that one is immortal the table is all small ints.
     #[inline]
     pub(super) fn table_is_immortal(table: &[pyo3::Py<pyo3::PyAny>]) -> bool {
+        // only where the probe accepted this interpreter's immortal layout
+        if STATE.load(Ordering::Relaxed) != 2 {
+            return false;
+        }
         match table.last() {
             Some(p) => unsafe { reads_immortal(p.as_ptr()) },
             None => false,
