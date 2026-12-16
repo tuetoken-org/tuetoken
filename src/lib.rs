@@ -1847,6 +1847,8 @@ struct Scratch {
     cjk_nxt: Vec<(usize, usize)>,
     // non-ASCII BPE misses seen before the character-fold table is built
     fold_seen: u32,
+    // ASCII BPE misses before the fold table exists (see `fold_table`)
+    fold_ascii: u32,
 }
 
 thread_local! {
@@ -3921,8 +3923,8 @@ impl Tokenizer {
     }
 
     /// The character-fold table (see `build_char_fold`). Built once this thread
-    /// has seen `FOLD_AFTER` non-ASCII BPE misses, so mostly-ASCII text with an
-    /// occasional accent never pays the ~1 ms build; until then (and for
+    /// has seen `FOLD_AFTER` non-ASCII BPE misses that are also >= 1 in 9 of its
+    /// misses, so mostly-ASCII text never pays the 1-2 ms build; until then (and for
     /// ineligible vocabs) returns None and the caller merges bytes, which gives
     /// the same ids.
     #[inline]
@@ -3934,8 +3936,16 @@ impl Tokenizer {
         if let Some(f) = self.char_fold.get() {
             return f.as_ref();
         }
-        s.fold_seen += 1;
-        if s.fold_seen < FOLD_AFTER {
+        s.fold_seen = s.fold_seen.saturating_add(1);
+        // Build only once non-ASCII misses are a real share of this thread's
+        // misses (>= 1 in 9): English with curly quotes or the odd accent never
+        // pays the 1-2 ms build; Chinese / Cyrillic text reaches it at once.
+        if s.fold_seen < FOLD_AFTER || s.fold_seen.saturating_mul(8) < s.fold_ascii {
+            if s.fold_ascii >= 1 << 14 {
+                // forget old history so a switch to CJK text is noticed
+                s.fold_ascii >>= 1;
+                s.fold_seen >>= 1;
+            }
             return None;
         }
         self.char_fold
@@ -4335,8 +4345,14 @@ impl Tokenizer {
         // Character folding: a chunk with foldable multi-byte characters enters
         // BPE with each of them as one symbol (2-3x fewer symbols for CJK). On
         // English/Cyrillic it measured neutral, on Chinese +45-76% cold 1-thread.
-        if mode == Merge::Auto && has_non_ascii(chunk) && self.try_fold(chunk, s) {
-            return;
+        if mode == Merge::Auto {
+            if has_non_ascii(chunk) {
+                if self.try_fold(chunk, s) {
+                    return;
+                }
+            } else if self.char_fold.get().is_none() {
+                s.fold_ascii = s.fold_ascii.saturating_add(1);
+            }
         }
         if self.byte_fast && mode != Merge::Stream && chunk.len() <= 64 {
             bpe::merge_bytes_into(chunk, &self.singleton_u32, &self.map, &mut s.out);
@@ -12902,6 +12918,50 @@ mod non_ascii_tests {
                 assert!(!super::has_non_ascii(&buf[..n]), "past-end byte counted n={n}");
                 buf[n] = b'a';
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_trigger_tests {
+    use super::*;
+
+    /// Mostly-ASCII misses with a few multi-byte characters must not build the
+    /// fold table; a switch to CJK text afterwards must build it within a few
+    /// thousand misses. `TUETOKEN_TOKENIZERS=a.json cargo test --release fold_trigger`
+    #[test]
+    fn fold_built_only_for_multibyte_heavy_text() {
+        let Ok(paths) = std::env::var("TUETOKEN_TOKENIZERS") else {
+            eprintln!("fold_trigger: TUETOKEN_TOKENIZERS not set, skipping");
+            return;
+        };
+        for path in paths.split(',').take(12) {
+            let t = Tokenizer::new(path).unwrap();
+            if t.byte_fallback || t.singleton_eow.is_some() || !t.is_byte_level {
+                continue;
+            }
+            let mut s = Scratch::default();
+            // ~60k distinct English-like misses, 1 in 40 with a curly quote
+            for i in 0..60_000u32 {
+                let w = if i % 40 == 0 { format!(" word{i}\u{2019}s") } else { format!(" w{i}x{}", i * 7) };
+                s.out.clear();
+                t.process_chunk(w.as_bytes(), &mut s, Merge::Auto);
+            }
+            assert!(t.char_fold.get().is_none(), "{path}: fold table built for English-like text");
+            // now CJK: distinct 2..6-character runs
+            let mut built_after = None;
+            for i in 0..20_000u32 {
+                let w: String = (0..2 + i % 5).map(|k| char::from_u32(0x4E00 + (i * 31 + k * 977) % 0x5000).unwrap()).collect();
+                s.out.clear();
+                t.process_chunk(w.as_bytes(), &mut s, Merge::Auto);
+                if t.char_fold.get().is_some() {
+                    built_after = Some(i);
+                    break;
+                }
+            }
+            let n = built_after.unwrap_or_else(|| panic!("{path}: fold table never built for CJK text"));
+            assert!(n < 5_000, "{path}: fold table built only after {n} CJK misses");
+            eprintln!("{path}: not built for English, built after {n} CJK misses");
         }
     }
 }
