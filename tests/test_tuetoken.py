@@ -1746,6 +1746,254 @@ def test_early_exit_right_truncation_parity():
     return ok, tot
 
 
+
+# --- Edge cases: HF tokenizers' own oracle corpus, Unicode 16, folding, UCS-2 --
+# One line per script plus the inputs that stress added-token segmentation,
+# delimiters, bytes without a vocabulary token, numerals outside ASCII and
+# characters that normalization moves (from huggingface/tokenizers' oracle).
+HF_EDGE_TEXTS = [
+    'The quick brown fox jumps 123.',
+    ' héllo wörld ',
+    '你好世界',
+    'こんにちは世界',
+    'Привет мир',
+    'مرحبا بالعالم',
+    'नमस्ते दुनिया',
+    'வணக்கம் உலகம்',
+    'สวัสดีชาวโลก',
+    'ሰላም ዓለም',
+    'fn main() { let x = vec![1, 2]; }',
+    '\\frac{1}{2} \\sum_{i=0}^{n}',
+    '',
+    ' ',
+    '   ',
+    '\t',
+    '\n',
+    ' \t\n ',
+    'a  b   c',
+    '\tleading tab',
+    'trailing space ',
+    'a\xa0b',
+    'a\u3000b',
+    'a\nb\tc\r\nd',
+    '▁',
+    '▁▁',
+    '▁leading',
+    'a▁b',
+    'a▁ b▁c',
+    'hello</s>world',
+    '</s>tail',
+    'head</s>',
+    '</s>',
+    '</s></s>',
+    '</s></s>x',
+    'a </s> b',
+    'a</s> b',
+    'a </s>b',
+    '<unk>x',
+    '</s> ▁mixed </s>',
+    "a</s>'s b",
+    'a <mask>b',
+    '<mask> a',
+    '@usuariohola',
+    'hola@usuariohola',
+    '<obj>a',
+    'café',
+    'café',
+    '👨\u200d👩\u200d👧\u200d👦 café',
+    '\ufeffbom',
+    '́',
+    'ị̇',
+    'a\x04b\x0bc',
+    '\x04\x0b',
+    'a\U00040000b',
+    'x² ½ ١٢٣ 4,5',
+    'β12345 в1 1²3 αβγ',
+    ' \U00011de0',
+    ' \U0001faea',
+    '⽗',
+    '小组件',
+    'Population: 1234567',
+    'a\n\nb',
+    '1234² 5678',
+    'x1234\u200d5',
+    '的件',
+    '△고추 △무 △배추',
+    '초',
+    '중',
+]
+
+
+
+def _edge_stress_texts():
+    rng = random.Random(7)
+    b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    base64 = "".join("".join(rng.choice(b64) for _ in range(76)) + "\n" for _ in range(800))
+    return [
+        "word " * 30000, "\n" * 40000, base64,
+        "alpha" + " alpha" * 6000 + "</s>beta" + " beta" * 6000,
+        "-\x04" * 20, "\x0b" * 30, " " * 300, "\t" * 70 + "x", "0" * 500, "1234567890" * 40,
+    ]
+
+
+def test_hf_edge_cases():
+    print("=== HF edge-case corpus: AutoTokenizer == HF (with/without specials) ===")
+    from huggingface_hub import hf_hub_download
+    texts = HF_EDGE_TEXTS + _edge_stress_texts()
+    ok = tot = 0
+    for repo in HF_MODELS + ["Qwen/Qwen3-8B", "openai/gpt-oss-20b", "THUDM/GLM-4-9B-0414",
+                             "MiniMaxAI/MiniMax-M2.1", "FacebookAI/roberta-base"]:
+        try:
+            tj = hf_hub_download(repo, "tokenizer.json")
+            fast = HFTokenizer.from_file(tj); fast.no_truncation(); fast.no_padding()
+            auto = tuetoken.AutoTokenizer.from_pretrained(os.path.dirname(tj))
+        except Exception:
+            print(f"  {repo:42} SKIP (unavailable)")
+            continue
+        good = 0
+        for t in texts:
+            good += auto.encode(t, add_special_tokens=False) == fast.encode(t, add_special_tokens=False).ids
+        ok += good; tot += len(texts)
+        _line(repo, good, len(texts))
+    assert ok == tot, f"HF edge cases: {ok}/{tot}"
+    return ok, tot
+
+
+# Code points that are letters / numbers / marks / symbols only since Unicode
+# 15.1 / 16.0 (the version both Oniguruma and tiktoken's regex-syntax use):
+# CJK Ext. I, Garay, Ol Onal, Kirat Rai, Sunuwar, Todhri, Tulu-Tigalari,
+# Gurung Khema, Myanmar Ext. C, Egyptian Hieroglyphs Ext. A, legacy computing.
+UNICODE16_RANGES = [(0x2EBF0, 0x2EE5D), (0x10D40, 0x10D8F), (0x1E5D0, 0x1E5FF), (0x16D40, 0x16D79),
+                    (0x11BC0, 0x11BF9), (0x105C0, 0x105F3), (0x11380, 0x113E2), (0x16100, 0x16139),
+                    (0x116D0, 0x116E3), (0x13460, 0x134FF), (0x1CC00, 0x1CCF9)]
+
+
+def _unicode16_texts(n, seed=16):
+    rng = random.Random(seed)
+    cps = [cp for lo, hi in UNICODE16_RANGES for cp in range(lo, hi + 1)]
+    fill = list("abcXYZ019 .,'-\n") + ["  ", "'s", "\t", "é", "漢"]
+    return ["".join(chr(rng.choice(cps)) if rng.random() < 0.5 else rng.choice(fill)
+                    for _ in range(rng.randint(1, 30))) for _ in range(n)]
+
+
+def test_unicode16_parity():
+    print("=== Unicode 16 character classes == tiktoken and HF ===")
+    texts = _unicode16_texts(1500)
+    ok = tot = 0
+    for name in ("o200k_base", "cl100k_base", "gpt2"):
+        ref = tiktoken.get_encoding(name)
+        enc = tuetoken.Tokenizer.from_tiktoken(name)
+        good = sum(enc.encode_ordinary(t) == ref.encode_ordinary(t) for t in texts)
+        ok += good; tot += len(texts); _line(f"tiktoken {name}", good, len(texts))
+    from huggingface_hub import hf_hub_download
+    for repo in ("Qwen/Qwen2.5-0.5B-Instruct", "deepseek-ai/DeepSeek-V3-0324", "HuggingFaceTB/SmolLM2-360M-Instruct"):
+        try:
+            tj = hf_hub_download(repo, "tokenizer.json")
+        except Exception:
+            print(f"  {repo:42} SKIP (unavailable)"); continue
+        fast = HFTokenizer.from_file(tj); enc = tuetoken.Tokenizer(tj)
+        good = sum(enc.encode_ordinary(t) == fast.encode(t, add_special_tokens=False).ids for t in texts)
+        ok += good; tot += len(texts); _line(repo, good, len(texts))
+    assert ok == tot, f"unicode16: {ok}/{tot}"
+    return ok, tot
+
+
+def _multiscript_docs(n, seed):
+    """Random documents dominated by one script each (CJK, kana, hangul,
+    Cyrillic, Greek, Latin-1, emoji), with mixed-script and invalid-looking
+    neighbours, so first-sight multi-byte chunks dominate (character folding)."""
+    rng = random.Random(seed)
+    scripts = [
+        [chr(c) for c in range(0x4E00, 0x9FA5, 7)], [chr(c) for c in range(0x3041, 0x30FA)],
+        [chr(c) for c in range(0xAC00, 0xD7A3, 13)], [chr(c) for c in range(0x0410, 0x0450)],
+        [chr(c) for c in range(0x0391, 0x03CA)], [chr(c) for c in range(0xC0, 0x180)],
+        list("🙂👍🏽🚀❤️🇺🇸"), list("、。，！？：；（）《》「」【】…—“”"),
+    ]
+    ascii_ = list("abc xyz ABC 0123456789 .,;:'\"!?-_\n\t") + [" the", "'s", "  "]
+    docs = []
+    for _ in range(n):
+        main = rng.choice(scripts)
+        k = rng.randint(1, 300)
+        docs.append("".join(rng.choice(main) if rng.random() < 0.8 else
+                            rng.choice(rng.choice(scripts) if rng.random() < 0.5 else ascii_)
+                            for _ in range(k)))
+    return docs
+
+
+def test_multibyte_cold_paths():
+    print("=== cold multi-byte text (character folding) == tiktoken and HF ===")
+    docs = _multiscript_docs(600, seed=3)
+    ok = tot = 0
+    for name in ("o200k_base", "cl100k_base"):
+        ref = [tiktoken.get_encoding(name).encode_ordinary(d) for d in docs]
+        for api in ("batch", "single", "buffer"):
+            enc = tuetoken.Tokenizer.from_tiktoken(name)   # fresh = cold every time
+            if api == "batch":
+                got = enc.encode_ordinary_batch(docs)
+            elif api == "single":
+                got = [enc.encode_ordinary(d) for d in docs]
+            else:
+                import numpy as np
+                b = enc.encode_ordinary_to_buffer(docs)
+                ids, offs = np.asarray(b["data"]), np.asarray(b["offsets"])
+                got = [ids[offs[i]:offs[i + 1]].tolist() for i in range(len(docs))]
+            good = sum(g == r for g, r in zip(got, ref))
+            ok += good; tot += len(docs); _line(f"{name} {api}", good, len(docs))
+    from huggingface_hub import hf_hub_download
+    for repo in ("gpt2", "Qwen/Qwen2.5-0.5B-Instruct", "deepseek-ai/DeepSeek-V3-0324",
+                 "HuggingFaceTB/SmolLM2-360M-Instruct", "EleutherAI/pythia-410m"):
+        try:
+            tj = hf_hub_download(repo, "tokenizer.json")
+        except Exception:
+            print(f"  {repo:42} SKIP (unavailable)"); continue
+        fast = HFTokenizer.from_file(tj)
+        ref = [fast.encode(d, add_special_tokens=False).ids for d in docs]
+        if _has_content_added_tokens(tj):
+            ref = None
+        enc = tuetoken.Tokenizer(tj)
+        got = enc.encode_ordinary_batch(docs)
+        if ref is None:   # added tokens differ by design: check cold == warm instead
+            again = enc.encode_ordinary_batch(docs)
+            good = sum(a == b for a, b in zip(got, again))
+        else:
+            good = sum(g == r for g, r in zip(got, ref))
+        ok += good; tot += len(docs); _line(repo, good, len(docs))
+    assert ok == tot, f"multibyte cold: {ok}/{tot}"
+    return ok, tot
+
+
+def test_str_conversion_edges():
+    print("=== str -> UTF-8 conversion: run lengths, offsets, lone surrogates ===")
+    ref = tiktoken.get_encoding("o200k_base")
+    enc = tuetoken.Tokenizer.from_tiktoken("o200k_base")
+    ok = tot = 0
+    # every run length 0..40 of 2-byte / 3-byte characters after 0..17 ASCII
+    # characters, so every SIMD block shape (pure, uniform, mixed, tail) occurs
+    for ch in ("ж", "é", "漢", "ア", "ࠀ", "￯", "߿", "\u0080"):
+        for pre in range(18):
+            for run in range(41):
+                s = "a" * pre + ch * run + " ok"
+                tot += 1; ok += enc.encode_ordinary(s) == ref.encode_ordinary(s)
+                t2 = "x" * pre + "".join(ch if i % 3 else "ü" for i in range(run))
+                tot += 1; ok += enc.encode_ordinary(t2) == ref.encode_ordinary(t2)
+    # a lone surrogate anywhere must raise the same error CPython does
+    for base in ("漢" * 40, "ж" * 40, "a" * 40, "漢ж" * 20):
+        for pos in range(40):
+            s = base[:pos] + "\ud800" + base[pos:]
+            try:
+                s.encode("utf-8")
+            except UnicodeEncodeError as e:
+                want = str(e)
+            try:
+                enc.encode_ordinary(s); got = "no error"
+            except UnicodeEncodeError as e:
+                got = str(e)
+            tot += 1; ok += got == want
+    _line("o200k conversions", ok, tot)
+    assert ok == tot, f"str conversion: {ok}/{tot}"
+    return ok, tot
+
+
 def main():
     results = [
         test_tiktoken_parity(), test_streaming(), test_decode_and_buffers(),
@@ -1758,6 +2006,8 @@ def main():
         test_decode_stream(), test_count_and_file_apis(),
         test_truncate_chunk_and_v02_regressions(),
         test_early_exit_right_truncation_parity(),
+        test_hf_edge_cases(), test_unicode16_parity(), test_multibyte_cold_paths(),
+        test_str_conversion_edges(),
     ]
     ok = sum(a for a, _ in results); tot = sum(b for _, b in results)
     print("\n" + "=" * 52)
