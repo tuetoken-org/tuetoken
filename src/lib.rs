@@ -295,6 +295,18 @@ mod immortal_ints {
         }
     }
 
+    /// Whether every int in a token-id table is immortal. A table is built
+    /// whole either from the pool (all immortal) or from fresh ints (mortal,
+    /// except the interpreter's small ints); its last entry tells which, and
+    /// when even that one is immortal the table is all small ints.
+    #[inline]
+    pub(super) fn table_is_immortal(table: &[pyo3::Py<pyo3::PyAny>]) -> bool {
+        match table.last() {
+            Some(p) => unsafe { reads_immortal(p.as_ptr()) },
+            None => false,
+        }
+    }
+
     static POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
     /// Pointers to immortal ints `0..n`, or None when unsupported / on failure.
@@ -314,6 +326,21 @@ mod immortal_ints {
             pool.push(p as usize);
         }
         Some(pool[..n].iter().map(|&p| p as *mut ffi::PyObject).collect())
+    }
+}
+
+/// Whether a token-id table holds only immortal ints (then filling a list
+/// needs no INCREF); false wherever the immortal pool is not compiled in.
+#[inline]
+fn table_is_immortal(table: &[Py<PyAny>]) -> bool {
+    #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+    {
+        immortal_ints::table_is_immortal(table)
+    }
+    #[cfg(not(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))))]
+    {
+        let _ = table;
+        false
     }
 }
 
@@ -2838,6 +2865,21 @@ impl Tokenizer {
         #[cfg(not(any(PyPy, GraalPy)))]
         let ob_item = (*(list as *mut ffi::PyListObject)).ob_item.add(base_idx);
 
+        // Immortal table: INCREF is a no-op there, so skip it (and the read of
+        // every int's refcount it implies): a plain pointer copy.
+        #[cfg(not(any(PyPy, GraalPy)))]
+        if table_is_immortal(table) {
+            for i in 0..n {
+                let t = *ip.add(i) as usize;
+                *ob_item.add(i) = if t < tlen {
+                    (*tp.add(t)).as_ptr()
+                } else {
+                    ffi::PyLong_FromUnsignedLong(t as _)
+                };
+            }
+            return;
+        }
+
         #[inline(always)]
         unsafe fn write_item(
             #[cfg(not(any(PyPy, GraalPy)))] ob_item: *mut *mut ffi::PyObject,
@@ -2953,6 +2995,7 @@ impl Tokenizer {
     /// Python list-of-lists from one contiguous token buffer + per-doc counts.
     fn data_to_pylists<'py>(&self, py: Python<'py>, data: &[u32], doc_counts: &[usize]) -> Bound<'py, PyList> {
         let table = self.ints(py);
+        let imm = table_is_immortal(table);
         let tlen = table.len();
         let tp = table.as_ptr();
         let dlen = data.len();
@@ -2964,7 +3007,7 @@ impl Tokenizer {
             for (d, &c) in doc_counts.iter().enumerate() {
                 let inner = pyo3::ffi::PyList_New(c as pyo3::ffi::Py_ssize_t);
                 assert!(!inner.is_null(), "list alloc");
-                if c >= 24 {
+                if c >= 24 || imm {
                     Self::fill_pylist_prefetched(table, &data[off..off + c], inner, 0);
                 } else {
                     for k in 0..c {
@@ -3002,6 +3045,7 @@ impl Tokenizer {
     ) -> Bound<'py, PyList> {
         let nrows: usize = chunks.iter().map(|(_, e)| e.len()).sum();
         let table = self.ints(py);
+        let imm = table_is_immortal(table);
         let tlen = table.len();
         let tp = table.as_ptr();
         // SAFETY: each new list's slots are filled exactly once with owned refs.
@@ -3016,7 +3060,7 @@ impl Tokenizer {
                     let c = end - off;
                     let inner = pyo3::ffi::PyList_New(c as pyo3::ffi::Py_ssize_t);
                     assert!(!inner.is_null(), "list alloc");
-                    if c >= 24 {
+                    if c >= 24 || imm {
                         Self::fill_pylist_prefetched(table, &data[off..end], inner, 0);
                     } else {
                         for k in 0..c {
