@@ -45,6 +45,17 @@ pub(crate) unsafe fn units_to_utf8<T: Copy + Into<u32>>(units: &[T], dst: *mut u
                 i += 8;
                 continue;
             }
+            // ASCII prefix of a mixed block in one narrow store. It writes 8
+            // bytes but advances by the prefix only: still inside an exact-sized
+            // buffer, since these 8 units encode to at least 8 bytes.
+            let non_ascii = vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(vcgtq_u16(v, vdupq_n_u16(0x7F)))));
+            let k = (non_ascii.trailing_zeros() >> 3) as usize;
+            if k > 0 {
+                vst1_u8(o, vmovn_u16(v));
+                o = o.add(k);
+                i += k;
+                continue;
+            }
             if ucs2_block8_neon(v, &mut o) {
                 i += 8;
                 continue;
