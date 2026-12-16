@@ -22,7 +22,37 @@ sys.path.insert(0, HERE)  # vendored _tiktoken_json helper
 
 import tuetoken
 import tiktoken
-from tokenizers import Tokenizer as HFTokenizer
+from tokenizers import Tokenizer as _HFRaw
+
+if hasattr(_HFRaw, "encode"):          # tokenizers 0.x
+    HFTokenizer = _HFRaw
+else:                                  # tokenizers >= 1.0: encode / decode live on compile()
+    class HFTokenizer:
+        """The slice of the 0.x `tokenizers.Tokenizer` API these tests use."""
+
+        def __init__(self, raw):
+            self._raw, self._c = raw, None
+
+        @classmethod
+        def from_file(cls, path):
+            return cls(_HFRaw.from_file(path))
+
+        def no_truncation(self):
+            self._raw.truncation, self._c = None, None
+
+        def no_padding(self):
+            self._raw.padding, self._c = None, None
+
+        def _compiled(self):
+            if self._c is None:
+                self._c = self._raw.compile()
+            return self._c
+
+        def encode(self, text, add_special_tokens=True):
+            return self._compiled().encode(text, add_special_tokens=add_special_tokens)
+
+        def decode(self, ids, skip_special_tokens=True):
+            return self._compiled().decode(ids, skip_special_tokens=skip_special_tokens)
 from _tiktoken_json import get_cached_tokenizer_path
 
 # --- varied test inputs + a deterministic medium corpus -----------------------
