@@ -912,6 +912,27 @@ const F_FORCED0: u32 = 1 << 14;
 const F_SLOW: u32 = 1 << 15;
 const BAD3_SHIFT: u32 = 16; // bits 16..=18: BAD flags of base-3..base-1 (bit 18 = base-1)
 const NA4_SHIFT: u32 = 20;  // bits 20..=23: bit k-1 = byte base-k is non-ASCII, k = 1..4
+/// bits 24..=25: digits already in the open digit group at the block end
+/// (1..=3; 0 = unknown), set only by the k = 3 fast paths.
+const DPH_SHIFT: u32 = 24;
+
+/// Digit-group phase carried to the next block: when the block ends in a
+/// digit run whose last group start is known and clean, the number of digits
+/// of that group inside this block (1..=3); else 0 (unknown).
+#[inline(always)]
+fn digit_phase_out(d: u64, starts: u64, bad: u64, k: u32) -> u32 {
+    if k != 3 || d >> 63 == 0 {
+        return 0;
+    }
+    let nd = !d;
+    let tr = if nd == 0 { u64::MAX } else { u64::MAX << (64 - nd.leading_zeros()) };
+    let st = starts & tr;
+    if st == 0 || bad & tr != 0 {
+        return 0;
+    }
+    let ph = st.leading_zeros() + 1;
+    if ph <= 3 { ph << DPH_SHIFT } else { 0 }
+}
 
 /// Slow-only cross-block carry masks (contraction spans crossing a 64B edge).
 /// Valid iff `(flags & F_SLOW) != 0`; never touched on the fast path.
@@ -1113,14 +1134,20 @@ fn digit_starts_ascii_general(d: u64, runs: u64, cd: bool, k: u32) -> (u64, u64)
 /// rare general `k` out-of-line so LLVM never emits vectorized `1..k` loop
 /// bloat inside the hot 64-byte scanner.
 #[inline(always)]
-fn digit_starts_ascii<const K: u32>(d: u64, cd: bool, runtime_k: u32) -> (u64, u64) {
+fn digit_starts_ascii<const K: u32>(d: u64, cd: bool, runtime_k: u32, phase: u32) -> (u64, u64) {
     let k = if K == u32::MAX { runtime_k } else { K };
     let runs = d & !p1(d, cd);
     match k {
         0 => (runs, 0),
         1 => (d, 0),
         3 => {
-            let bad = d & !d.wrapping_add(1) & (cd as u64).wrapping_neg();
+            // Leading run carried over from the previous block. With a known
+            // `phase` (digits already in the open group, 1..=3) its group starts
+            // are exact: the first at `3 - phase`, then every 3. Unknown (0):
+            // the run is `bad` and resolved by the scalar fallback.
+            let lead = d & !d.wrapping_add(1) & (cd as u64).wrapping_neg();
+            let (seed, bad) = if phase != 0 { (lead & (1u64 << (3 - phase)), 0) } else { (0, lead) };
+            let runs = runs | seed;
             let dm = d & (d << 1) & (d << 2);
             let mut st = runs;
             let first_extra = (runs << 3) & dm;
@@ -1285,7 +1312,7 @@ fn generic_fast<const FULL: bool, const K: u32, const NO_NL: bool>(
         ostart
     };
     let lstart = m.l & (p1f(m.d, flags, 2) | p1f(m.nl, flags, 3) | (o_before & !p1f(ostart_c, flags, 8)));
-    let (dstart, dbad) = digit_starts_ascii::<K>(m.d, fbit(flags, F_D), max_digits);
+    let (dstart, dbad) = digit_starts_ascii::<K>(m.d, fbit(flags, F_D), max_digits, (flags >> DPH_SHIFT) & 3);
     let (wsstart, wsbad, _, cont_ws, next_na) = ws_starts_nl_fast::<FULL>(b, base, valid, m.ws, m.nl, if NO_NL { 0 } else { o_before }, fbit(flags, F_WS));
     let mut starts = ostart | lstart | dstart | wsstart | (((flags >> 14) & 1) as u64);
     let mut bad = cont_ws | (m.ws & ((next_na as u64) << 63)) | dbad | wsbad;
@@ -1323,7 +1350,8 @@ fn generic_fast<const FULL: bool, const K: u32, const NO_NL: bool>(
         | top_bit(m.nl, 3)
         | top_bit(m.ws, 4)
         | top_bit(ostart_c, 8)
-        | (((bad >> 61) as u32) << BAD3_SHIFT);
+        | (((bad >> 61) as u32) << BAD3_SHIFT)
+        | digit_phase_out(m.d, starts, bad, if K == u32::MAX { max_digits } else { K });
     Some((starts, bad, out_flags))
 }
 
@@ -1456,7 +1484,7 @@ fn camel_fast<const FULL: bool, const C_MODE: u8, const K: u32>(
     let seed = m.sl & p1(abs_nl, (flags & (F_ABS_NL | F_ABS_SL)) != 0);
     let abs_sl = (m.sl.wrapping_add(seed) ^ m.sl) & m.sl;
     let mut ostart = (o & !o_before & !p1f(m.sp, flags, 1) & !abs_sl) | (o & !m.sl & p1f(abs_sl, flags, 10));
-    let (dstart, dbad) = digit_starts_ascii::<K>(m.d, fbit(flags, F_D), max_digits);
+    let (dstart, dbad) = digit_starts_ascii::<K>(m.d, fbit(flags, F_D), max_digits, (flags >> DPH_SHIFT) & 3);
     let mut bad = cont_ws | (m.ws & ((next_na as u64) << 63)) | dbad | wsbad;
     let ws_unk = m.ws & bad;
     let useed = (m.sl & p1f(ws_unk, flags, 11)) | (m.sl & (((flags >> 12) & 1) as u64));
@@ -1531,7 +1559,8 @@ fn camel_fast<const FULL: bool, const C_MODE: u8, const K: u32>(
         | top_bit(ws_unk, 11)
         | top_bit(sl_unk, 12)
         | top_bit(contr_end, 13)
-        | (((bad >> 61) as u32) << BAD3_SHIFT);
+        | (((bad >> 61) as u32) << BAD3_SHIFT)
+        | digit_phase_out(m.d, starts, bad, if K == u32::MAX { max_digits } else { K });
     Some((starts, bad, out_flags))
 }
 
@@ -2856,6 +2885,25 @@ mod tests {
             let n = (lcg(&mut seed) % 300) as usize;
             let t: String = (0..n).map(|_| C[(lcg(&mut seed) as usize) % C.len()]).collect();
             check(&t);
+        }
+    }
+
+    /// Digit runs of every length 1..=200 starting at every offset of a block,
+    /// between all kinds of neighbours: exercises the digit-group phase carried
+    /// across 64-byte edges (and its unknown / realigned fallbacks).
+    #[test]
+    fn block_scan_equals_serial_digit_runs() {
+        const SEPS: &[&str] = &[" ", ",", ".", "x", "0x", "\n", "  ", "'s ", "é", "漢", "\u{a0}", "٣", "-"];
+        let mut seed = 2718u64;
+        for len in 1..=200usize {
+            for off in 0..64usize {
+                let pre: String = (0..off).map(|i| if i % 7 == 6 { ' ' } else { 'a' }).collect();
+                let sep = SEPS[(lcg(&mut seed) as usize) % SEPS.len()];
+                let digits: String = (0..len).map(|i| (b'0' + ((i * 7 + off) % 10) as u8) as char).collect();
+                let tail_len = (lcg(&mut seed) % 90) as usize;
+                let tail: String = (0..tail_len).map(|i| (b'0' + (i % 10) as u8) as char).collect();
+                check(&format!("{pre}{digits}{sep}{tail}{sep}{digits}"));
+            }
         }
     }
 
