@@ -12346,3 +12346,181 @@ mod fold_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pretok_reference_tests {
+    use super::*;
+
+    const GPT2_PAT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+
+    /// Independent reference pre-tokenizer built straight from tokenizer.json with
+    /// fancy-regex (no hand-written machines): `Sequence`, `Split(Regex, Isolated)`,
+    /// `ByteLevel` (GPT-2 regex when `use_regex`), `Digits`. None = unsupported.
+    fn reference_splitter(pre: &serde_json::Value) -> Option<Vec<(fancy_regex::Regex, bool)>> {
+        let mut out = Vec::new();
+        fn walk(v: &serde_json::Value, out: &mut Vec<(fancy_regex::Regex, bool)>) -> Option<()> {
+            match v.get("type")?.as_str()? {
+                "Sequence" => {
+                    for p in v.get("pretokenizers")?.as_array()? {
+                        walk(p, out)?;
+                    }
+                }
+                "Split" => {
+                    let r = v.get("pattern")?.get("Regex")?.as_str()?;
+                    let inv = v.get("invert").and_then(|x| x.as_bool()) == Some(true);
+                    // Isolated keeps matches and gaps; Removed+invert keeps only matches
+                    let keep_gaps = match (v.get("behavior")?.as_str()?, inv) {
+                        ("Isolated", false) => true,
+                        ("Removed", true) => false,
+                        _ => return None,
+                    };
+                    out.push((fancy_regex::Regex::new(&pretok_pipe::onig_to_fancy_pub(r)).ok()?, keep_gaps));
+                }
+                "ByteLevel" => {
+                    if v.get("add_prefix_space").and_then(|x| x.as_bool()) == Some(true) {
+                        return None;
+                    }
+                    if v.get("use_regex").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        out.push((fancy_regex::Regex::new(GPT2_PAT).unwrap(), true));
+                    }
+                }
+                "Digits" => {
+                    let ind = v.get("individual_digits").and_then(|x| x.as_bool()).unwrap_or(false);
+                    out.push((fancy_regex::Regex::new(if ind { r"\p{N}" } else { r"\p{N}+" }).unwrap(), true));
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        walk(pre, &mut out)?;
+        Some(out)
+    }
+
+    /// Isolated split of `pieces` by `re` (HF semantics: matches and the gaps
+    /// between them all become pieces).
+    fn split_isolated(text: &str, pieces: &[(usize, usize)], re: &fancy_regex::Regex, keep_gaps: bool) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(a, b) in pieces {
+            let s = &text[a..b];
+            let mut last = 0;
+            for m in re.find_iter(s) {
+                let m = m.unwrap();
+                if m.start() > last && keep_gaps {
+                    out.push((a + last, a + m.start()));
+                }
+                if m.end() > m.start() {
+                    out.push((a + m.start(), a + m.end()));
+                }
+                last = m.end();
+            }
+            if last < s.len() && keep_gaps {
+                out.push((a + last, b));
+            }
+        }
+        out
+    }
+
+    fn random_text(rng: &mut u64, n: usize) -> String {
+        const POOL: &[&str] = &[
+            "a", "b", "Z", "Q", "x", "é", "É", "ß", "ø", "Ω", "ж", "Ж", "ي", "ह", "\u{0301}", "\u{0915}\u{094D}",
+            "漢", "字", "テ", "ス", "한", "🙂", "👍🏽", "\u{1F1E9}\u{1F1EA}",
+            // Unicode 15.1 / 16.0 letters and marks (Oniguruma and regex-syntax are 16.0)
+            "\u{2EBF0}", "\u{10D4A}", "\u{1E5D0}", "\u{16D43}", "\u{11F04}", "\u{10D69}", "\u{16D40}",
+            "0", "1", "7", "9", "٣", "²", "Ⅻ",
+            " ", " ", " ", "  ", "\t", "\n", "\n\n", "\r\n", "\r", "\u{a0}", "\u{2028}", "\u{3000}", "\u{200b}", "\u{0b}",
+            "'", "'s", "'S", "'t", "'re", "'VE", "'ll", "'d", "'m", "’", "\"", ".", ",", "!", "?", "-", "_", "/", "\\",
+            "(", ")", "{", "}", "<", ">", "=", "+", "*", "#", "@", "$", "%", "&", "|", "~", "`", "^", ":", ";",
+            "—", "…", "“", "”", "«", "»", "€", "©", "™",
+            "the", " the", "The", "HTTPServer", "camelCase", "snake_case", "0x1F", "3.14159", "1,000,000",
+            "12345678901234567890", "    ", "        ", "\n    ", "\t\t", "don't", "DON'T", "I'm",
+        ];
+        let mut s = String::new();
+        let mut next = || {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        };
+        while s.len() < n {
+            // runs of one item make long digit / space / letter runs across blocks
+            let item = POOL[(next() % POOL.len() as u64) as usize];
+            let reps = if next() % 6 == 0 { 1 + next() % 40 } else { 1 };
+            for _ in 0..reps {
+                s.push_str(item);
+            }
+        }
+        s
+    }
+
+    /// End to end against an independent reference: fancy-regex pre-tokenizer
+    /// from tokenizer.json + plain canonical BPE per piece, vs the production
+    /// `encode_range` (block scanner, record pipeline, caches, folding), with the
+    /// same text shifted through all 64 block alignments.
+    /// `TUETOKEN_TOKENIZERS=a.json,b.json cargo test --release pretok_reference -- --nocapture`
+    #[test]
+    fn pretok_reference_all_alignments() {
+        let Ok(paths) = std::env::var("TUETOKEN_TOKENIZERS") else {
+            eprintln!("pretok_reference_all_alignments: TUETOKEN_TOKENIZERS not set, skipping");
+            return;
+        };
+        let docs: usize = std::env::var("PRETOK_DOCS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        for path in paths.split(',') {
+            let j: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let Some(pre) = j.get("pre_tokenizer").filter(|v| !v.is_null()) else { continue };
+            let t = Tokenizer::new(path).unwrap();
+            if t.byte_fallback || t.singleton_eow.is_some() || !t.is_byte_level || !(t.normalizer.is_identity() || t.normalizer.is_unicode_only()) {
+                eprintln!("{path}: skipped (not plain byte-level)");
+                continue;
+            }
+            let Some(res) = reference_splitter(pre) else {
+                eprintln!("{path}: skipped (pre-tokenizer outside the reference)");
+                continue;
+            };
+            let mut rng = 0xDEADBEEF12345678u64 ^ path.len() as u64;
+            let mut s = Scratch::default();
+            s.dyn_cache.claim(t.uid);
+            let mut cs = bpe::CanonScratch::default();
+            let mut checked = 0usize;
+            for d in 0..docs {
+                let body = random_text(&mut rng, 40 + (d % 7) * 60);
+                for shift in 0..64usize {
+                    let pre_txt = random_text(&mut rng, shift);
+                    // normalize first (NFC etc.); both sides then see the same text
+                    let text = t.normalizer.apply(&format!("{pre_txt}{body}")).into_owned();
+                    // reference ids
+                    let mut pieces = vec![(0usize, text.len())];
+                    for (re, keep_gaps) in &res {
+                        pieces = split_isolated(&text, &pieces, re, *keep_gaps);
+                    }
+                    let mut want: Vec<u32> = Vec::new();
+                    for &(a, b) in &pieces {
+                        let pb = &text.as_bytes()[a..b];
+                        if let Some(map) = &t.ignore_lookup {
+                            if let Some(&id) = map.get(pb) {
+                                want.push(id);
+                                continue;
+                            }
+                        }
+                        let mut ids: Vec<u32> = pb.iter().map(|&x| t.singleton[x as usize] as u32).collect();
+                        bpe::merge_canonical(&mut ids, &t.map, &mut cs);
+                        want.extend_from_slice(&ids);
+                    }
+                    s.out.clear();
+                    t.encode_into_norm(&text, Merge::Auto, true, &mut s);
+                    if s.out != want {
+                        let k = s.out.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(want.len().min(s.out.len()));
+                        panic!(
+                            "{path}: shift {shift}: ids differ at token {k}\ngot  {:?}\nwant {:?}\ntext {:?}\npieces {:?}",
+                            &s.out[k.saturating_sub(2)..(k + 4).min(s.out.len())],
+                            &want[k.saturating_sub(2)..(k + 4).min(want.len())],
+                            text,
+                            pieces.iter().map(|&(a, b)| &text[a..b]).collect::<Vec<_>>()
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            eprintln!("{path}: {checked} texts exact ({:?})", t.fast_pretok);
+        }
+    }
+}

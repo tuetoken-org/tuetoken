@@ -223,6 +223,11 @@ fn decode_bytelevel_bytes(s: &str, c2b: &[u16; 324], out: &mut Vec<u8>) {
 /// quantifier stacks a second quantifier onto the `{...}` atom (e.g. Dolphin's
 /// `\p{Nd}{3}+` means 1+ groups of 3 digits), whereas `fancy-regex` parses `{3}+`
 /// as a possessive fixed repeat of 3. Plain `{m,n}?` stays lazy as in both engines.
+#[cfg(test)]
+pub(crate) fn onig_to_fancy_pub(pat: &str) -> String {
+    onig_to_fancy(pat)
+}
+
 fn onig_to_fancy(pat: &str) -> String {
     let b = pat.as_bytes();
     let n = b.len();
