@@ -2057,6 +2057,71 @@ def test_long_pieces():
     return ok, tot
 
 
+
+def test_int_objects():
+    print("=== returned ints: values survive churn, pool shared, opt-out works ===")
+    import gc, subprocess
+    ref = tiktoken.get_encoding("o200k_base")
+    rng = random.Random(5)
+    texts = ["".join(rng.choice("abc def 0123 漢字 é\n.") for _ in range(rng.randint(1, 2000))) for _ in range(300)]
+    want = [ref.encode_ordinary(x) for x in texts]
+    ok = tot = 0
+    a = tuetoken.Tokenizer.from_tiktoken("o200k_base")
+    first = a.encode_ordinary_batch(texts)
+    for _ in range(25):   # many tokenizers and result lists created and dropped
+        b = tuetoken.Tokenizer.from_tiktoken("cl100k_base")
+        junk = b.encode_ordinary_batch(texts[:80]) + [b.encode_ordinary(x) for x in texts[:80]]
+        del b, junk
+        gc.collect()
+    # run the ids through the interpreter's specialised int paths (compare,
+    # arithmetic, hashing, sorting, unpacking) while lists come and go: a
+    # mis-marked shared int shows up here as a crash or a changed value
+    acc = 0
+    for rep in range(40):
+        ids = a.encode_ordinary(texts[rep % len(texts)]) + a.encode_ordinary_batch(texts[:4])[rep % 4]
+        for i in ids:
+            if i < 0 or i >= 1 << 20 or not (i == i + 0) or i != int(str(i)):
+                acc -= 1 << 40
+            acc += (i * 3 - i // 2) % 1009 + (i & 7)
+        d = {i: i for i in ids}; srt = sorted(set(ids)); x, *rest = srt or [0]
+        acc += len(d) + x + len(rest)
+        del ids, d, srt, rest
+    exp = 0
+    for rep in range(40):
+        ids = want[rep % len(texts)] + want[:4][rep % 4]
+        for i in ids:
+            exp += (i * 3 - i // 2) % 1009 + (i & 7)
+        srt = sorted(set(ids)); exp += len(set(ids)) + (srt[0] if srt else 0) + max(len(srt) - 1, 0)
+    # the same few ints through hot chained compares / arithmetic many times
+    # (where a 3.14 interpreter with a wrongly marked int frees it: segfault),
+    # in a child process so a crash is a failure, not the end of the suite
+    hot = ("import tuetoken\n"
+           "t = tuetoken.Tokenizer.from_tiktoken('o200k_base')\n"
+           "ids = t.encode_ordinary('hello world, the 1234 tokens')\n"
+           "s = 0\n"
+           "for k in range(200000):\n"
+           "    s += all(0 <= i < 300000 for i in ids) + (ids[k % len(ids)] * 2 > -1)\n"
+           "    if k % 1000 == 0: ids = t.encode_ordinary_batch(['hello world, the 1234 tokens'])[0]\n"
+           "print(s)\n")
+    r = subprocess.run([sys.executable, "-c", hot], capture_output=True, text=True)
+    tot += 5
+    ok += r.returncode == 0 and r.stdout.strip() == "400000"
+    ok += acc == exp
+    ok += first == want
+    ok += a.encode_ordinary_batch(texts) == want
+    ok += all(type(i) is int and 0 <= i < len(ref._mergeable_ranks) + 2048 for ids in first for i in ids)
+    # with the opt-out the same ids come back (plain refcounted ints)
+    code = ("import tuetoken,tiktoken,random,sys;r=random.Random(5);"
+            "t=[''.join(r.choice('abc def 0123 漢字 é\\n.') for _ in range(r.randint(1,2000))) for _ in range(300)];"
+            "e=tuetoken.Tokenizer.from_tiktoken('o200k_base');x=tiktoken.get_encoding('o200k_base');"
+            "sys.exit(0 if e.encode_ordinary_batch(t)==[x.encode_ordinary(s) for s in t] else 1)")
+    env = dict(os.environ, TUETOKEN_MORTAL_INTS="1")
+    tot += 1; ok += subprocess.run([sys.executable, "-c", code], env=env).returncode == 0
+    _line("int objects", ok, tot)
+    assert ok == tot, f"int objects: {ok}/{tot}"
+    return ok, tot
+
+
 def main():
     results = [
         test_tiktoken_parity(), test_streaming(), test_decode_and_buffers(),
@@ -2070,7 +2135,7 @@ def main():
         test_truncate_chunk_and_v02_regressions(),
         test_early_exit_right_truncation_parity(),
         test_hf_edge_cases(), test_unicode16_parity(), test_multibyte_cold_paths(),
-        test_str_conversion_edges(), test_long_pieces(),
+        test_str_conversion_edges(), test_long_pieces(), test_int_objects(),
     ]
     ok = sum(a for a, _ in results); tot = sum(b for _, b in results)
     print("\n" + "=" * 52)
