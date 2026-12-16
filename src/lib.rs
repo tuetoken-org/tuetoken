@@ -12524,3 +12524,56 @@ mod pretok_reference_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod long_merge_tests {
+    use super::*;
+
+    /// The rank bucket queue used for very long pieces must give exactly the
+    /// binary heap's result, on monotonic and rank-inverted tables, for long
+    /// random / repetitive / periodic / word-salad / CJK byte sequences.
+    /// `TUETOKEN_TOKENIZERS=a.json,b.json cargo test --release long_merge -- --nocapture`
+    #[test]
+    fn long_merge_matches_heap() {
+        let Ok(paths) = std::env::var("TUETOKEN_TOKENIZERS") else {
+            eprintln!("long_merge_matches_heap: TUETOKEN_TOKENIZERS not set, skipping");
+            return;
+        };
+        let iters: usize = std::env::var("LONG_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let mut rng = 0x5DEECE66Du64;
+        let mut next = |m: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % m
+        };
+        let words: &[&str] = &["the", "and", "tion", "ing", "over", "struct", "aa", "a", "ab", "ba", "über", "漢字", "の", "1", "00"];
+        for path in paths.split(',') {
+            let t = Tokenizer::new(path).unwrap();
+            if t.byte_fallback || t.singleton_eow.is_some() || !t.is_byte_level {
+                continue;
+            }
+            let mut s1 = bpe::CanonScratch::default();
+            let mut s2 = bpe::CanonScratch::default();
+            for it in 0..iters {
+                let n = 1000 + next(12000) as usize;
+                let mut b: Vec<u8> = Vec::with_capacity(n + 8);
+                match it % 6 {
+                    0 => while b.len() < n { b.push(b"ACGT"[next(4) as usize]) },
+                    1 => while b.len() < n { b.extend_from_slice(words[next(words.len() as u64) as usize].as_bytes()) },
+                    2 => { let c = b"ab .x"[next(5) as usize]; b.resize(n, c) },
+                    3 => { let per = 1 + next(7) as usize; let pat: Vec<u8> = (0..per).map(|_| b"abcxyz"[next(6) as usize]).collect(); while b.len() < n { b.extend_from_slice(&pat) } },
+                    4 => while b.len() < n { b.push(b"0123456789abcdefABCDEF+/"[next(24) as usize]) },
+                    _ => while b.len() < n { b.push(next(256) as u8) },
+                }
+                let base: Vec<u32> = b.iter().filter(|&&x| t.singleton[x as usize] >= 0).map(|&x| t.singleton[x as usize] as u32).collect();
+                let mut want = base.clone();
+                bpe::merge_canonical_heap(&mut want, &t.map, &mut s1);
+                let mut got = base.clone();
+                bpe::merge_canonical(&mut got, &t.map, &mut s2);
+                assert_eq!(got, want, "{path}: case {it} (kind {}) n={}", it % 6, base.len());
+            }
+            eprintln!("{path}: {iters} long pieces exact");
+        }
+    }
+}

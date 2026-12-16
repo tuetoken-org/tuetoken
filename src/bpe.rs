@@ -2812,6 +2812,191 @@ pub struct CanonScratch {
     rnk: Vec<u32>,
     heap: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
     out: Vec<u32>,
+    bq: RankQueue,
+}
+
+/// Bucket queue keyed by merge rank for very long pieces: per-rank singly
+/// linked lists of positions plus a 3-level occupancy bitmap (find-min = three
+/// `tzcnt`s). Every list is emptied before `merge_canonical_long` returns, so
+/// the rank-indexed arrays are reused across calls without clearing.
+#[derive(Default)]
+struct RankQueue {
+    head: Vec<u32>,
+    l0: Vec<u64>,
+    l1: Vec<u64>,
+    l2: Vec<u64>,
+    node_pos: Vec<u32>,
+    node_next: Vec<u32>,
+    batch: Vec<u32>,
+}
+
+const BQ_NONE: u32 = u32::MAX;
+
+impl RankQueue {
+    fn ensure(&mut self, r: u32) {
+        let need = r as usize + 1;
+        if need > self.head.len() {
+            // grow in 4096-rank steps (at least 1.5x): sized by the ranks seen,
+            // not rounded up to a power of two (~1 MB for a 250k-merge vocab)
+            let n = need.max(self.head.len() * 3 / 2).next_multiple_of(4096);
+            self.head.resize(n, BQ_NONE);
+            self.l0.resize(n.div_ceil(64), 0);
+            self.l1.resize(n.div_ceil(64 * 64), 0);
+            self.l2.resize(n.div_ceil(64 * 64 * 64), 0);
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, r: u32, pos: u32) {
+        if r as usize >= self.head.len() {
+            self.ensure(r);
+        }
+        let ru = r as usize;
+        let node = self.node_pos.len() as u32;
+        self.node_pos.push(pos);
+        // SAFETY: ru < head.len() (ensured above); bitmap lengths follow head.
+        unsafe {
+            self.node_next.push(*self.head.get_unchecked(ru));
+            *self.head.get_unchecked_mut(ru) = node;
+            *self.l0.get_unchecked_mut(ru >> 6) |= 1u64 << (ru & 63);
+            *self.l1.get_unchecked_mut(ru >> 12) |= 1u64 << ((ru >> 6) & 63);
+            *self.l2.get_unchecked_mut(ru >> 18) |= 1u64 << ((ru >> 12) & 63);
+        }
+    }
+
+    /// Lowest non-empty rank, or None.
+    #[inline(always)]
+    fn min(&self) -> Option<u32> {
+        let w2 = self.l2.iter().position(|&w| w != 0)?;
+        let i1 = (w2 << 6) | self.l2[w2].trailing_zeros() as usize;
+        let i0 = (i1 << 6) | self.l1[i1].trailing_zeros() as usize;
+        Some(((i0 << 6) | self.l0[i0].trailing_zeros() as usize) as u32)
+    }
+
+    /// Move rank `r`'s positions into `batch` (ascending) and empty its bucket.
+    fn take_sorted(&mut self, r: u32) {
+        let ru = r as usize;
+        self.batch.clear();
+        let mut nd = self.head[ru];
+        while nd != BQ_NONE {
+            self.batch.push(self.node_pos[nd as usize]);
+            nd = self.node_next[nd as usize];
+        }
+        self.head[ru] = BQ_NONE;
+        self.l0[ru >> 6] &= !(1u64 << (ru & 63));
+        if self.l0[ru >> 6] == 0 {
+            self.l1[ru >> 12] &= !(1u64 << ((ru >> 6) & 63));
+            if self.l1[ru >> 12] == 0 {
+                self.l2[ru >> 18] &= !(1u64 << ((ru >> 12) & 63));
+            }
+        }
+        if self.batch.len() > 1 {
+            self.batch.sort_unstable();
+        }
+    }
+}
+
+/// Pieces at least this many symbols long use the rank bucket queue instead of
+/// the binary heap. Measured faster from ~65 symbols up (1.2x at 100 bytes,
+/// 3-4x at 1 MB, where every heap push / pop misses cache).
+pub const LONG_CANON_MIN: usize = 65;
+
+/// `merge_canonical` for very long pieces, same result: merges in strictly
+/// increasing (rank, position) order. All positions of the current lowest rank
+/// are taken at once and applied left to right. A merge never creates a pair of
+/// its own rank (the new token's bytes are longer than either part), and on a
+/// rank-inverted table a merge that creates a LOWER-ranked pair stops the batch
+/// and returns the rest to the queue, so the global order is exactly the heap's.
+fn merge_canonical_long(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScratch) {
+    let n = tokens.len();
+    let none = n as u32;
+    s.prev.clear();
+    s.next.clear();
+    s.rnk.clear();
+    s.prev.reserve(n);
+    s.next.reserve(n);
+    s.rnk.reserve(n);
+    for i in 0..n {
+        s.prev.push(if i == 0 { none } else { (i - 1) as u32 });
+        s.next.push((i + 1) as u32);
+    }
+    let q = &mut s.bq;
+    q.node_pos.clear();
+    q.node_next.clear();
+    // push in descending position so each bucket list comes out nearly ascending
+    s.rnk.resize(n, u32::MAX);
+    for i in (0..n - 1).rev() {
+        let r = unsafe { map.lookup_rank(*tokens.get_unchecked(i), *tokens.get_unchecked(i + 1)) };
+        s.rnk[i] = r;
+        if r != u32::MAX {
+            q.push(r, i as u32);
+        }
+    }
+    let mut batch = std::mem::take(&mut q.batch);
+    while let Some(r) = q.min() {
+        q.batch = std::mem::take(&mut batch);
+        q.take_sorted(r);
+        batch = std::mem::take(&mut q.batch);
+        let mut bi = 0usize;
+        while bi < batch.len() {
+            let i = batch[bi] as usize;
+            bi += 1;
+            if unsafe { *s.rnk.get_unchecked(i) } != r {
+                continue;
+            }
+            let j = unsafe { *s.next.get_unchecked(i) } as usize;
+            let t = map.target(r);
+            let mut lower = false;
+            unsafe {
+                *tokens.get_unchecked_mut(i) = t;
+                *s.rnk.get_unchecked_mut(j) = u32::MAX;
+                let k = *s.next.get_unchecked(j);
+                *s.next.get_unchecked_mut(i) = k;
+                if k != none {
+                    *s.prev.get_unchecked_mut(k as usize) = i as u32;
+                }
+                let p = *s.prev.get_unchecked(i);
+                if p != none {
+                    let pu = p as usize;
+                    let pr = map.lookup_rank(*tokens.get_unchecked(pu), t);
+                    *s.rnk.get_unchecked_mut(pu) = pr;
+                    if pr != u32::MAX {
+                        q.push(pr, p);
+                        lower |= pr < r;
+                    }
+                }
+                if k != none {
+                    let nr = map.lookup_rank(t, *tokens.get_unchecked(k as usize));
+                    *s.rnk.get_unchecked_mut(i) = nr;
+                    if nr != u32::MAX {
+                        q.push(nr, i as u32);
+                        lower |= nr < r;
+                    }
+                } else {
+                    *s.rnk.get_unchecked_mut(i) = u32::MAX;
+                }
+            }
+            if lower {
+                // a lower rank must run first: hand the rest of this rank back
+                for &pos in &batch[bi..] {
+                    q.push(r, pos);
+                }
+                break;
+            }
+        }
+    }
+    q.batch = batch;
+    s.out.clear();
+    let mut i = 0u32;
+    loop {
+        s.out.push(unsafe { *tokens.get_unchecked(i as usize) });
+        let nx = unsafe { *s.next.get_unchecked(i as usize) };
+        if nx == none {
+            break;
+        }
+        i = nx;
+    }
+    std::mem::swap(tokens, &mut s.out);
 }
 
 /// Canonical BPE (exact HF/tiktoken semantics): repeatedly merge the single
@@ -2821,13 +3006,26 @@ pub struct CanonScratch {
 /// (monotonic or rank-inverted) and 20-100x faster than `StreamTables` on long
 /// chunks (> 64 bytes) because it never walks `next_token1_dest` chains.
 pub fn merge_canonical(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScratch) {
-    use std::cmp::Reverse;
     let n = tokens.len();
     if n <= 1 {
         return;
     }
     if n <= MAX_SMALL && !map.buckets.is_empty() {
         merge_small_canonical(tokens, map);
+        return;
+    }
+    if n >= LONG_CANON_MIN {
+        merge_canonical_long(tokens, map, s);
+        return;
+    }
+    merge_canonical_heap(tokens, map, s);
+}
+
+/// The binary-heap form of `merge_canonical` (any length; reference for tests).
+pub fn merge_canonical_heap(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScratch) {
+    use std::cmp::Reverse;
+    let n = tokens.len();
+    if n <= 1 {
         return;
     }
     let none = n as u32; // sentinel for "no neighbour"
