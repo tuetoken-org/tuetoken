@@ -1994,6 +1994,39 @@ def test_str_conversion_edges():
     return ok, tot
 
 
+
+def test_long_pieces():
+    print("=== very long single pre-tokens (bucket-queue merge) == tiktoken and HF ===")
+    rng = random.Random(11)
+    han = [chr(c) for c in range(0x4E00, 0x9FA5, 3)]
+    words = ["the", "and", "tion", "ing", "over", "struct", "qu", "x"]
+    texts = [
+        "".join(rng.choice("ACGT") for _ in range(60000)),
+        "a" * 70000, "ab" * 30000, "abc" * 20001, " " * 5000 + "x",
+        "".join(rng.choice(words) for _ in range(15000)),
+        "".join(rng.choice(han) for _ in range(20000)),
+        "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(50000)),
+        " ".join("".join(rng.choice(words) for _ in range(rng.randint(20, 400))) for _ in range(60)),
+    ]
+    ok = tot = 0
+    for name in ("o200k_base", "cl100k_base", "gpt2"):
+        ref = tiktoken.get_encoding(name)
+        enc = tuetoken.Tokenizer.from_tiktoken(name)
+        good = sum(enc.encode_ordinary(t) == ref.encode_ordinary(t) for t in texts)
+        ok += good; tot += len(texts); _line(f"tiktoken {name}", good, len(texts))
+    from huggingface_hub import hf_hub_download
+    for repo in ("Qwen/Qwen2.5-0.5B-Instruct", "HuggingFaceTB/SmolLM2-360M-Instruct", "deepseek-ai/DeepSeek-V3-0324"):
+        try:
+            tj = hf_hub_download(repo, "tokenizer.json")
+        except Exception:
+            print(f"  {repo:42} SKIP (unavailable)"); continue
+        fast = HFTokenizer.from_file(tj); enc = tuetoken.Tokenizer(tj)
+        good = sum(enc.encode_ordinary(t) == fast.encode(t, add_special_tokens=False).ids for t in texts)
+        ok += good; tot += len(texts); _line(repo, good, len(texts))
+    assert ok == tot, f"long pieces: {ok}/{tot}"
+    return ok, tot
+
+
 def main():
     results = [
         test_tiktoken_parity(), test_streaming(), test_decode_and_buffers(),
@@ -2007,7 +2040,7 @@ def main():
         test_truncate_chunk_and_v02_regressions(),
         test_early_exit_right_truncation_parity(),
         test_hf_edge_cases(), test_unicode16_parity(), test_multibyte_cold_paths(),
-        test_str_conversion_edges(),
+        test_str_conversion_edges(), test_long_pieces(),
     ]
     ok = sum(a for a, _ in results); tot = sum(b for _, b in results)
     print("\n" + "=" * 52)
