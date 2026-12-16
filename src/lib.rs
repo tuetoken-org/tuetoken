@@ -173,6 +173,150 @@ impl DecodeEntry {
     }
 }
 
+/// Immortal shared token-id ints (CPython 3.12+, 64-bit, GIL builds).
+///
+/// Returning `list[int]` means one INCREF per id when the list is built and one
+/// DECREF per id when it dies, each a write to a different int object: more
+/// time than the tokenization itself on token-dense text. CPython treats an
+/// object whose low 32 refcount bits are all ones as immortal (how it pins
+/// small ints and interned strings): INCREF / DECREF then only read it.
+///
+/// One process-wide pool of such ints, grown under the GIL to the largest
+/// vocabulary seen, is shared by every tokenizer, so the memory is bounded by
+/// that vocabulary (~32 bytes per id) instead of one table per tokenizer, and a
+/// second tokenizer's first call just copies pointers. Off when the probe does
+/// not see an immortal word; `TUETOKEN_MORTAL_INTS=1` turns it off.
+#[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+mod immortal_ints {
+    use pyo3::ffi;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    /// How ints are made immortal, decided once: 1 = copy the small-int word
+    /// (3.12 / 3.13 layout: the word is exactly 0xFFFFFFFF, no flag bits),
+    /// 2 = call the interpreter's own `_Py_SetImmortal` (3.14+, where flags in
+    /// the high half matter and the word is not ours to invent).
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    static SET_IMMORTAL: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn word(p: *mut ffi::PyObject) -> *mut u64 {
+        p as *mut u64 // ob_refcnt (and on 3.14+ ob_overflow / ob_flags)
+    }
+
+    #[inline]
+    unsafe fn reads_immortal(p: *mut ffi::PyObject) -> bool {
+        (*word(p) as u32 as i32) < 0 // CPython's _Py_IsImmortal on 64-bit GIL builds
+    }
+
+    fn supported() -> bool {
+        static STATE: AtomicU8 = AtomicU8::new(0); // 0 unchecked, 1 no, 2 yes
+        let s = STATE.load(Ordering::Relaxed);
+        if s != 0 {
+            return s == 2;
+        }
+        let ok = cfg!(target_endian = "little")
+            && std::env::var_os("TUETOKEN_MORTAL_INTS").is_none()
+            && unsafe { probe() };
+        STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+        ok
+    }
+
+    #[cfg(unix)]
+    fn find_set_immortal() -> usize {
+        extern "C" {
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let rtld_default = -2isize as *mut std::ffi::c_void;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let rtld_default = std::ptr::null_mut();
+        unsafe { dlsym(rtld_default, c"_Py_SetImmortal".as_ptr()) as usize }
+    }
+    #[cfg(not(unix))]
+    fn find_set_immortal() -> usize {
+        0
+    }
+
+    /// Pick a mode for the running interpreter and check it on a throwaway
+    /// int (leaked if it worked). Only versions whose layout was tested are
+    /// let in: 3.12 / 3.13 copy the small-int word, 3.14 calls
+    /// `_Py_SetImmortal`; anything else keeps ordinary ints.
+    unsafe fn probe() -> bool {
+        let (major, minor) = ((ffi::Py_Version >> 24) & 0xFF, (ffi::Py_Version >> 16) & 0xFF);
+        if major != 3 {
+            return false;
+        }
+        let one = ffi::PyLong_FromLong(1);
+        if one.is_null() {
+            ffi::PyErr_Clear();
+            return false;
+        }
+        let small = *word(one);
+        ffi::Py_DecRef(one);
+        match minor {
+            12 | 13 if small == 0xFFFF_FFFF => MODE.store(1, Ordering::Relaxed),
+            14 => {
+                let f = find_set_immortal();
+                if f == 0 {
+                    return false;
+                }
+                SET_IMMORTAL.store(f, Ordering::Relaxed);
+                MODE.store(2, Ordering::Relaxed);
+            }
+            _ => return false,
+        }
+        let t = ffi::PyLong_FromLong(987_654_321);
+        if t.is_null() {
+            ffi::PyErr_Clear();
+            return false;
+        }
+        mark(t);
+        let w = *word(t);
+        ffi::Py_IncRef(t);
+        ffi::Py_IncRef(t);
+        ffi::Py_DecRef(t);
+        ffi::Py_DecRef(t);
+        let ok = reads_immortal(t) && *word(t) == w;
+        if !ok {
+            ffi::Py_DecRef(t); // not immortal after all: release our reference
+        }
+        ok
+    }
+
+    unsafe fn mark(p: *mut ffi::PyObject) {
+        if reads_immortal(p) {
+            return; // the interpreter's own static small ints: leave them be
+        }
+        if MODE.load(Ordering::Relaxed) == 1 {
+            *word(p) = 0xFFFF_FFFF;
+        } else {
+            let f: unsafe extern "C" fn(*mut ffi::PyObject) =
+                std::mem::transmute(SET_IMMORTAL.load(Ordering::Relaxed));
+            f(p);
+        }
+    }
+
+    static POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    /// Pointers to immortal ints `0..n`, or None when unsupported / on failure.
+    /// Caller holds the GIL.
+    pub(super) fn table(n: usize) -> Option<Vec<*mut ffi::PyObject>> {
+        if !supported() {
+            return None;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.len() < n {
+            let p = unsafe { ffi::PyLong_FromUnsignedLongLong(pool.len() as u64) };
+            if p.is_null() {
+                unsafe { ffi::PyErr_Clear() };
+                return None;
+            }
+            unsafe { mark(p) };
+            pool.push(p as usize);
+        }
+        Some(pool[..n].iter().map(|&p| p as *mut ffi::PyObject).collect())
+    }
+}
+
 /// Runtime-verified direct `PyLongObject` 1-digit fast reader for CPython 3.12+
 /// 64-bit (handles `0 <= id < 2^30` in 3 instructions with zero C-API calls).
 /// Self-verifies layout once against live `PyLong` objects so any future ABI
@@ -2648,6 +2792,11 @@ impl Tokenizer {
 
     fn ints<'py>(&self, py: Python<'py>) -> &Vec<Py<PyAny>> {
         self.int_table.get_or_init(|| {
+            #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+            if let Some(ptrs) = immortal_ints::table(self.vocab_size) {
+                // SAFETY: live immortal ints; the borrowed INCREF is a no-op on them.
+                return ptrs.into_iter().map(|p| unsafe { Bound::from_borrowed_ptr(py, p) }.unbind()).collect();
+            }
             (0..self.vocab_size as u64)
                 .map(|i| i.into_pyobject(py).unwrap().into_any().unbind())
                 .collect()
