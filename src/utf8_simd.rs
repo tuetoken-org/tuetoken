@@ -30,6 +30,45 @@ pub(crate) unsafe fn units_to_utf8<T: Copy + Into<u32>>(units: &[T], dst: *mut u
     let mut i = 0usize;
     let mut o = dst;
     let src = units.as_ptr() as *const u8;
+    // UCS-2 on ARM64: 8 units per step (ASCII narrow, or all-2-byte / all-3-byte
+    // interleaved stores); mixed blocks fall through to the scalar loop below
+    // one unit at a time.
+    #[cfg(target_arch = "aarch64")]
+    if w == 2 {
+        use std::arch::aarch64::*;
+        let sp = src as *const u16;
+        while i + 8 <= n {
+            let v = vld1q_u16(sp.add(i));
+            if vmaxvq_u16(v) < 0x80 {
+                vst1_u8(o, vmovn_u16(v));
+                o = o.add(8);
+                i += 8;
+                continue;
+            }
+            if ucs2_block8_neon(v, &mut o) {
+                i += 8;
+                continue;
+            }
+            let c = *sp.add(i) as u32;
+            if c < 0x80 {
+                *o = c as u8;
+                o = o.add(1);
+            } else if c < 0x800 {
+                *o = 0xC0 | (c >> 6) as u8;
+                *o.add(1) = 0x80 | (c & 0x3F) as u8;
+                o = o.add(2);
+            } else {
+                if (0xD800..0xE000).contains(&c) {
+                    return Err(i);
+                }
+                *o = 0xE0 | (c >> 12) as u8;
+                *o.add(1) = 0x80 | ((c >> 6) & 0x3F) as u8;
+                *o.add(2) = 0x80 | (c & 0x3F) as u8;
+                o = o.add(3);
+            }
+            i += 1;
+        }
+    }
     // ASCII fast path: 8 bytes of input per step
     let per = 8 / w;
     let hi: u64 = match w {
@@ -355,6 +394,39 @@ pub(crate) fn latin1_to_utf8_append(src: &[u8], dst: &mut Vec<u8>) {
     }
 }
 
+/// Encode 8 UCS-2 units that are ALL 2-byte (0x80..0x800) or ALL 3-byte
+/// (0x800.., no surrogates) with one interleaved store (24 / 16 bytes).
+/// Returns false (writes nothing) for any other mix; the caller then handles
+/// the units one at a time. `o` must have room for 24 bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn ucs2_block8_neon(v: std::arch::aarch64::uint16x8_t, o: &mut *mut u8) -> bool {
+    use std::arch::aarch64::*;
+    let mn = vminvq_u16(v);
+    let mx = vmaxvq_u16(v);
+    if mn >= 0x800 {
+        // reject surrogates 0xD800..0xE000 (the scalar path reports them)
+        let sur = vceqq_u16(vandq_u16(v, vdupq_n_u16(0xF800)), vdupq_n_u16(0xD800));
+        if vmaxvq_u16(sur) != 0 {
+            return false;
+        }
+        let b0 = vmovn_u16(vorrq_u16(vshrq_n_u16::<12>(v), vdupq_n_u16(0xE0)));
+        let b1 = vmovn_u16(vorrq_u16(vandq_u16(vshrq_n_u16::<6>(v), vdupq_n_u16(0x3F)), vdupq_n_u16(0x80)));
+        let b2 = vmovn_u16(vorrq_u16(vandq_u16(v, vdupq_n_u16(0x3F)), vdupq_n_u16(0x80)));
+        vst3_u8(*o, uint8x8x3_t(b0, b1, b2));
+        *o = o.add(24);
+        true
+    } else if mn >= 0x80 && mx < 0x800 {
+        let b0 = vmovn_u16(vorrq_u16(vshrq_n_u16::<6>(v), vdupq_n_u16(0xC0)));
+        let b1 = vmovn_u16(vorrq_u16(vandq_u16(v, vdupq_n_u16(0x3F)), vdupq_n_u16(0x80)));
+        vst2_u8(*o, uint8x8x2_t(b0, b1));
+        *o = o.add(16);
+        true
+    } else {
+        false
+    }
+}
+
 /// SIMD-accelerated store-and-skip UCS-2 (`u16`) -> UTF-8 append into a
 /// reusable L1/L2 Vec. Packs 32 (AVX2) / 16 (NEON/SSE2) code units per step;
 /// rejects lone surrogates (`0xD800..0xE000`) with `Err(code_unit_index)`.
@@ -383,6 +455,10 @@ pub(crate) fn ucs2_to_utf8_append(src: &[u16], dst: &mut Vec<u8>) -> Result<(), 
             if (lo | hi) == 0 {
                 o = o.add(16);
                 i += 16;
+            } else if lo == u64::MAX && ucs2_block8_neon(v0, &mut o) {
+                // all 8 units 2-byte or all 3-byte (CJK/Cyrillic runs): one
+                // interleaved vst2/vst3 instead of 8 single-char iterations
+                i += 8;
             } else {
                 let tz = if lo != 0 {
                     (lo.trailing_zeros() >> 3) as usize
@@ -590,4 +666,62 @@ mod tests {
             assert_eq!(unsafe { ucs4_to_utf8_ptr(&bad, exact_buf.as_mut_ptr()) }, Err(pos));
         }
     }
+
+    /// Both UCS-2 paths (append + exact-sized pointer writer) against std's
+    /// encoder: random runs of ASCII / 2-byte / 3-byte / surrogate units in
+    /// every block alignment, so all-2-byte / all-3-byte / mixed 8-unit blocks
+    /// and the surrogate rejection inside a "uniform" 3-byte block all occur.
+    #[test]
+    fn ucs2_paths_match_std_random() {
+        let mut rng = 0x2545F4914F6CDD1Du64;
+        let mut next = |m: u32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % m as u64) as u32
+        };
+        for _ in 0..200_000 {
+            let n = next(70) as usize;
+            let mode = next(6);
+            let mut src: Vec<u16> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let class = if mode < 3 { mode } else { next(3) };
+                let c = match class {
+                    0 => 0x20 + next(0x5F),
+                    1 => 0x80 + next(0x780),
+                    _ => {
+                        let c = 0x800 + next(0xF800);
+                        if (0xD800..0xE000).contains(&c) { c + 0x800 } else { c }
+                    }
+                };
+                src.push(c as u16);
+            }
+            // occasionally plant a lone surrogate
+            let sur = if n > 0 && next(5) == 0 {
+                let p = next(n as u32) as usize;
+                src[p] = (0xD800 + next(0x800)) as u16;
+                Some(p)
+            } else {
+                None
+            };
+            let mut got = Vec::new();
+            let r = ucs2_to_utf8_append(&src, &mut got);
+            let mut exact = vec![0u8; utf8_len(&src)];
+            let r2 = unsafe { units_to_utf8(&src, exact.as_mut_ptr()) };
+            match sur {
+                Some(p) => {
+                    assert_eq!(r, Err(p), "{src:x?}");
+                    assert_eq!(r2, Err(p), "{src:x?}");
+                }
+                None => {
+                    let want = String::from_utf16(&src).unwrap();
+                    assert_eq!(r, Ok(()));
+                    assert_eq!(got, want.as_bytes(), "{src:x?}");
+                    assert_eq!(r2, Ok(want.len()));
+                    assert_eq!(exact, want.as_bytes(), "{src:x?}");
+                }
+            }
+        }
+    }
+
 }
