@@ -12529,6 +12529,57 @@ mod pretok_reference_tests {
 mod long_merge_tests {
     use super::*;
 
+    /// Up to `max` id triples [w, x, y] / [x, y, w] from a tokenizer.json whose
+    /// periodic repetition makes merging (x, y) create a lower-ranked pair.
+    fn inverted_triples(path: &str, t: &Tokenizer, max: usize) -> Vec<Vec<u32>> {
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let (Some(vocab), Some(merges)) = (j["model"]["vocab"].as_object(), j["model"]["merges"].as_array()) else {
+            return Vec::new();
+        };
+        let id = |s: &str| vocab.get(s).and_then(|v| v.as_u64()).map(|v| v as u32);
+        let pair = |m: &serde_json::Value| -> Option<(String, String)> {
+            match m {
+                serde_json::Value::String(s) => s.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())),
+                serde_json::Value::Array(v) => Some((v.first()?.as_str()?.to_string(), v.get(1)?.as_str()?.to_string())),
+                _ => None,
+            }
+        };
+        let mut by_left: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+        let mut by_right: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+        let mut list = Vec::new();
+        for m in merges {
+            let Some((a, b)) = pair(m) else { continue };
+            let (Some(x), Some(y), Some(z)) = (id(&a), id(&b), id(&(a.clone() + &b))) else { continue };
+            by_left.entry(x).or_default().push(y);
+            by_right.entry(y).or_default().push(x);
+            list.push((x, y, z));
+        }
+        let rank = |a: u32, b: u32| unsafe { t.map.lookup_rank(a, b) };
+        let mut out = Vec::new();
+        for &(x, y, z) in &list {
+            let r = rank(x, y);
+            if r == u32::MAX {
+                continue;
+            }
+            for &w in by_right.get(&z).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if rank(w, z) < r && rank(w, x) > r && rank(y, w) > r {
+                    out.push(vec![w, x, y]);
+                    break;
+                }
+            }
+            for &w in by_left.get(&z).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if rank(z, w) < r && rank(y, w) > r && rank(w, x) > r {
+                    out.push(vec![x, y, w]);
+                    break;
+                }
+            }
+            if out.len() >= max {
+                break;
+            }
+        }
+        out
+    }
+
     /// The rank bucket queue used for very long pieces must give exactly the
     /// binary heap's result, on monotonic and rank-inverted tables, for long
     /// random / repetitive / periodic / word-salad / CJK byte sequences.
@@ -12573,7 +12624,24 @@ mod long_merge_tests {
                 bpe::merge_canonical(&mut got, &t.map, &mut s2);
                 assert_eq!(got, want, "{path}: case {it} (kind {}) n={}", it % 6, base.len());
             }
-            eprintln!("{path}: {iters} long pieces exact");
+            // Rank-inverted shapes: (x, y) -> z at rank r where a pair of z
+            // with a neighbour w ranks below r, repeated as one long piece, so
+            // nearly every rank-r merge interrupts its batch (the case that
+            // must fall back to the heap instead of going quadratic).
+            let trip = inverted_triples(path, &t, 24);
+            for (k, ids) in trip.iter().enumerate() {
+                let reps = [700usize, 5000, 40000][k % 3];
+                let base: Vec<u32> = (0..reps).flat_map(|_| ids.iter().copied()).collect();
+                let mut want = base.clone();
+                bpe::merge_canonical_heap(&mut want, &t.map, &mut s1);
+                let t0 = std::time::Instant::now();
+                let mut got = base.clone();
+                bpe::merge_canonical(&mut got, &t.map, &mut s2);
+                let dt = t0.elapsed();
+                assert_eq!(got, want, "{path}: inverted triple {ids:?} x{reps}");
+                assert!(dt.as_millis() < 500, "{path}: inverted triple {ids:?} x{reps} took {dt:?}");
+            }
+            eprintln!("{path}: {iters} long pieces + {} rank-inverted periodic pieces exact", trip.len());
         }
     }
 }

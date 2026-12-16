@@ -2873,6 +2873,25 @@ impl RankQueue {
         Some(((i0 << 6) | self.l0[i0].trailing_zeros() as usize) as u32)
     }
 
+    /// Empty every bucket (the per-rank lists are reused across calls).
+    fn clear_all(&mut self) {
+        while let Some(r) = self.min() {
+            let ru = r as usize;
+            self.head[ru] = BQ_NONE;
+            self.l0[ru >> 6] = 0;
+            self.l1[ru >> 12] &= !(1u64 << ((ru >> 6) & 63));
+            if self.l1[ru >> 12] == 0 {
+                self.l2[ru >> 18] &= !(1u64 << ((ru >> 12) & 63));
+            }
+            // l0 word cleared whole: reset the other heads it covered too
+            let base = ru & !63;
+            let end = (base + 64).min(self.head.len());
+            for h in &mut self.head[base..end] {
+                *h = BQ_NONE;
+            }
+        }
+    }
+
     /// Move rank `r`'s positions into `batch` (ascending) and empty its bucket.
     fn take_sorted(&mut self, r: u32) {
         let ru = r as usize;
@@ -2907,6 +2926,8 @@ pub const LONG_CANON_MIN: usize = 65;
 /// its own rank (the new token's bytes are longer than either part), and on a
 /// rank-inverted table a merge that creates a LOWER-ranked pair stops the batch
 /// and returns the rest to the queue, so the global order is exactly the heap's.
+/// Positions handed back are capped at n in total, after which the heap finishes
+/// the piece, so the worst case stays O(n log n).
 fn merge_canonical_long(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScratch) {
     let n = tokens.len();
     let none = n as u32;
@@ -2933,6 +2954,7 @@ fn merge_canonical_long(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScra
         }
     }
     let mut batch = std::mem::take(&mut q.batch);
+    let mut requeued = 0usize;
     while let Some(r) = q.min() {
         q.batch = std::mem::take(&mut batch);
         q.take_sorted(r);
@@ -2977,7 +2999,26 @@ fn merge_canonical_long(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScra
                 }
             }
             if lower {
-                // a lower rank must run first: hand the rest of this rank back
+                // a lower rank must run first: hand the rest of this rank back.
+                // Rank-inverted tables can make this happen at every merge of a
+                // long periodic piece (quadratic), so past a linear budget the
+                // rest of the piece finishes on the heap from the current state.
+                requeued += batch.len() - bi;
+                if requeued > n {
+                    q.batch = batch;
+                    q.clear_all();
+                    s.heap.clear();
+                    let mut i = 0u32;
+                    while i != none {
+                        let ri = unsafe { *s.rnk.get_unchecked(i as usize) };
+                        if ri != u32::MAX {
+                            s.heap.push(std::cmp::Reverse(((ri as u64) << 32) | (i as u64)));
+                        }
+                        i = unsafe { *s.next.get_unchecked(i as usize) };
+                    }
+                    heap_run(tokens, map, s, none);
+                    return;
+                }
                 for &pos in &batch[bi..] {
                     q.push(r, pos);
                 }
@@ -3071,7 +3112,13 @@ pub fn merge_canonical_heap(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut Canon
         }
     }
     s.rnk.push(u32::MAX);
+    heap_run(tokens, map, s, none);
+}
 
+/// Heap phase of canonical BPE over the linked list in `s` (prev / next / rnk
+/// current, `s.heap` holding every live pair), then gather the survivors.
+fn heap_run(tokens: &mut Vec<u32>, map: &MergeMap, s: &mut CanonScratch, none: u32) {
+    use std::cmp::Reverse;
     // Pop lowest (rank, position). `rnk[i]` always equals the exact current
     // pair rank of `(tokens[i], tokens[next[i]])` (or `u32::MAX` if dead/tail),
     // validating pops with zero hash probes.
