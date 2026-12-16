@@ -959,13 +959,17 @@ def test_whisper():
                         at.decode(ids, skip_special_tokens=skip, decode_with_timestamps=ts_flag)
                         == hf.decode(ids, skip_special_tokens=skip, decode_with_timestamps=ts_flag)
                     )
-        # batch_decode (small serial + >32K-token parallel path!)
+        # batch_decode (small serial + >32K-token parallel path!) must equal
+        # decode per item. (Compared with HF's decode, not its batch_decode:
+        # in transformers 5.x WhisperTokenizerFast.batch_decode keeps the
+        # <|startofprev|> prompt text under skip_special_tokens=True while its
+        # own decode strips it.)
         for skip in (False, True):
             for ts_flag in (False, True):
                 n_tot += 1
                 n_ok += int(
                     at.batch_decode(dec_cases, skip_special_tokens=skip, decode_with_timestamps=ts_flag)
-                    == hf.batch_decode(dec_cases, skip_special_tokens=skip, decode_with_timestamps=ts_flag)
+                    == [hf.decode(c, skip_special_tokens=skip, decode_with_timestamps=ts_flag) for c in dec_cases]
                 )
         big_batch = dec_cases * 500  # > 32K tokens -> exercises parallel decode_batch path
         n_tot += 1
