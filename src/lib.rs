@@ -214,7 +214,8 @@ mod immortal_ints {
         if s != 0 {
             return s == 2;
         }
-        let ok = cfg!(target_endian = "little")
+        // Linux and macOS only: the layout was tested there, not on Windows.
+        let ok = cfg!(all(target_endian = "little", unix))
             && std::env::var_os("TUETOKEN_MORTAL_INTS").is_none()
             && unsafe { probe() };
         STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
@@ -242,10 +243,14 @@ mod immortal_ints {
     /// let in: 3.12 / 3.13 copy the small-int word, 3.14 calls
     /// `_Py_SetImmortal`; anything else keeps ordinary ints.
     unsafe fn probe() -> bool {
-        let (major, minor) = ((ffi::Py_Version >> 24) & 0xFF, (ffi::Py_Version >> 16) & 0xFF);
-        if major != 3 {
+        // Runtime version from `Py_GetVersion()` ("3.12.3 (main, ...)"): a
+        // function, unlike the `Py_Version` data symbol, which a Windows DLL
+        // import cannot link as a plain extern static.
+        let v = std::ffi::CStr::from_ptr(ffi::Py_GetVersion()).to_bytes();
+        let mut it = v.split(|&c| c == b'.' || c == b' ').map(|p| std::str::from_utf8(p).ok().and_then(|p| p.parse::<u32>().ok()));
+        let (Some(Some(3)), Some(Some(minor))) = (it.next(), it.next()) else {
             return false;
-        }
+        };
         let one = ffi::PyLong_FromLong(1);
         if one.is_null() {
             ffi::PyErr_Clear();
