@@ -479,6 +479,11 @@ def _patch_fast_class(cls: type) -> None:
         pad_norm = _normalize_padding(padding)
         trunc_norm = _normalize_truncation(truncation)
         rt = getattr(return_tensors, "value", return_tensors)
+        # transformers >= 5.2x passes sanitize_control_tokens=False from
+        # apply_chat_template(tokenize=True); False is a plain call.
+        fast_kwargs = not kwargs or (
+            len(kwargs) == 1 and "sanitize_control_tokens" in kwargs and not kwargs["sanitize_control_tokens"]
+        )
 
         if (
             tue is not None
@@ -496,7 +501,7 @@ def _patch_fast_class(cls: type) -> None:
             and not return_special_tokens_mask
             and not return_offsets_mapping
             and not return_length
-            and not kwargs
+            and fast_kwargs
         ):
             is_str = isinstance(text, str)
             is_str_list = (
