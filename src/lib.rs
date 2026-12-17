@@ -6698,7 +6698,10 @@ impl Tokenizer {
         pts
     }
 
-    fn split_points(b: &[u8], seg: usize) -> Vec<usize> {
+    /// `isolated`: each segment is encoded on its own (pre-tokenizer pipelines),
+    /// so only cuts after a lone newline are exact (`pretok_pipe::nl_letter_cut`).
+    /// BlockScan segments scan the whole buffer and keep their look-ahead.
+    fn split_points(b: &[u8], seg: usize, isolated: bool) -> Vec<usize> {
         let n = b.len();
         let mut pts = vec![0usize];
         let mut target = seg;
@@ -6709,7 +6712,7 @@ impl Tokenizer {
             while i + 1 < lim {
                 if let Some(rel) = memchr::memchr(b'\n', &b[i..lim - 1]) {
                     let p = i + rel + 1;
-                    if b[p].is_ascii_alphabetic() {
+                    if if isolated { pretok_pipe::nl_letter_cut(b, p) } else { b[p].is_ascii_alphabetic() } {
                         found = Some(p);
                         break;
                     }
@@ -6733,8 +6736,8 @@ impl Tokenizer {
     /// Split points guaranteed invariant under ALL four Unicode normalization forms
     /// (NFC/NFD/NFKC/NFKD) AND exact chunk boundaries: `b[p-1] == '\n'`, `b[p]` is
     /// ASCII alphabetic, and `b[p+1]` (if present) is ASCII (so no following
-    /// combining mark can compose with `b[p]`).
-    fn split_points_unicode(b: &[u8], seg: usize) -> Vec<usize> {
+    /// combining mark can compose with `b[p]`). `isolated` as in `split_points`.
+    fn split_points_unicode(b: &[u8], seg: usize, isolated: bool) -> Vec<usize> {
         let n = b.len();
         let mut pts = vec![0usize];
         let mut target = seg;
@@ -6745,7 +6748,9 @@ impl Tokenizer {
             while i + 1 < lim {
                 if let Some(rel) = memchr::memchr(b'\n', &b[i..lim - 1]) {
                     let p = i + rel + 1;
-                    if b[p].is_ascii_alphabetic() && (p + 1 == n || b[p + 1] < 0x80) {
+                    if (if isolated { pretok_pipe::nl_letter_cut(b, p) } else { b[p].is_ascii_alphabetic() })
+                        && (p + 1 == n || b[p + 1] < 0x80)
+                    {
                         found = Some(p);
                         break;
                     }
@@ -6887,12 +6892,12 @@ impl Tokenizer {
                         items.push((i as u32, w[0], w[1], true));
                     }
                 } else if defer_norm {
-                    let pts = Self::split_points_unicode(b, seg_bytes);
+                    let pts = Self::split_points_unicode(b, seg_bytes, self.fast_pretok == FastPretok::Pipe);
                     for w in pts.windows(2) {
                         items.push((i as u32, w[0], w[1], true));
                     }
                 } else {
-                    let pts = Self::split_points(b, seg_bytes);
+                    let pts = Self::split_points(b, seg_bytes, self.fast_pretok == FastPretok::Pipe);
                     for w in pts.windows(2) {
                         items.push((i as u32, w[0], w[1], true));
                     }
@@ -12962,6 +12967,43 @@ mod fold_trigger_tests {
             let n = built_after.unwrap_or_else(|| panic!("{path}: fold table never built for CJK text"));
             assert!(n < 5_000, "{path}: fold table built only after {n} CJK misses");
             eprintln!("{path}: not built for English, built after {n} CJK misses");
+        }
+    }
+}
+
+#[cfg(test)]
+mod split_point_tests {
+    use super::*;
+
+    /// Pipeline segments are encoded on their own, so their cuts must follow a
+    /// lone '\n' (see `pretok_pipe::nl_letter_cut`); BlockScan segments keep
+    /// look-ahead into the whole buffer and may also cut after "\n\n".
+    #[test]
+    fn isolated_split_points_follow_a_lone_newline() {
+        let parts = ["x = ''\n\nfrom y", "end.\n\nThe", "a \nb", "a\r\nb", "a\u{a0}\nb", "word\nNext", "\u{4e2d}\nA"];
+        let mut text = String::new();
+        let mut i = 0usize;
+        while text.len() < 3_000_000 {
+            text.push_str(parts[i % parts.len()]);
+            text.push_str(" filler, 123 ");
+            i += 1;
+        }
+        let b = text.as_bytes();
+        let ws_before = |p: usize| {
+            let c = b[p - 2];
+            c <= b' ' || (c >= 0x80 && b[..p - 1].ends_with("\u{a0}".as_bytes()))
+        };
+        for seg in [64usize, 1000, 65_536] {
+            for unicode in [false, true] {
+                let split = |iso| if unicode { Tokenizer::split_points_unicode(b, seg, iso) } else { Tokenizer::split_points(b, seg, iso) };
+                let strict = split(true);
+                assert!(strict.len() > 2, "no cuts at seg {seg}");
+                for &p in &strict[1..strict.len() - 1] {
+                    assert!(b[p - 1] == b'\n' && b[p].is_ascii_alphabetic() && !ws_before(p), "bad cut at {p}: {:?}", &text[p - 4..p + 2]);
+                }
+                let loose = split(false);
+                assert!(loose[1..loose.len() - 1].iter().any(|&p| ws_before(p)), "seg {seg}: BlockScan rule changed");
+            }
         }
     }
 }

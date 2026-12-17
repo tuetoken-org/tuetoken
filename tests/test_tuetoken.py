@@ -2126,6 +2126,46 @@ def test_int_objects():
     return ok, tot
 
 
+def test_long_document_splits():
+    # A long document is encoded in windows / per-thread segments cut before a
+    # letter that follows '\n'. Pre-tokenizer pipelines (Falcon) encode each
+    # piece on its own, so a cut after "\n\n" or " \n" used to merge the
+    # newlines that HF splits. Every API and thread count must equal HF.
+    print("=== long documents split across windows/threads == HF ===")
+    from huggingface_hub import hf_hub_download
+    import numpy as np
+    parts = ["x = ''\n\nfrom y", "end.\n\nThe", "a \nb", "a\r\nb", "a\t\nB", "a\u00a0\nb",
+             "word\nNext", "cafe\u0301 x\n\nfrom", "\u4e2d\u6587\n\nAbc", "A\u030a\nx", " 12345\n\nq"]
+    rng = random.Random(11)
+    text = "".join(rng.choice(parts) + " filler words, 123" * rng.randrange(6) for _ in range(30000))
+    ok = tot = 0
+    for repo in ("tiiuae/falcon-7b", "Qwen/Qwen3-0.6B", "openai-community/gpt2"):
+        try:
+            tj = hf_hub_download(repo, "tokenizer.json")
+        except Exception:
+            print(f"  {repo:42} SKIP (unavailable)")
+            continue
+        hf = HFTokenizer.from_file(tj); hf.no_truncation(); hf.no_padding()
+        want = hf.encode(text, add_special_tokens=False).ids
+        R = tuetoken.Tokenizer(tj)
+        got = {
+            "encode_ordinary": R.encode_ordinary(text),
+            "batch 1T": R.encode_ordinary_batch([text], num_threads=1)[0],
+            "batch 14T": R.encode_ordinary_batch([text], num_threads=14)[0],
+            "buffer str 14T": R.encode_ordinary_to_buffer([text], num_threads=14)["data"].tolist(),
+            "buffer bytes 14T": R.encode_ordinary_to_buffer([text.encode()], num_threads=14)["data"].tolist(),
+        }
+        for name, ids in got.items():
+            tot += 1
+            if ids == want:
+                ok += 1
+            else:
+                print(f"  {repo:42} {name}: {len(ids)} vs HF {len(want)} [FAIL]")
+        _line(repo, ok, tot)
+    assert ok == tot, f"long document splits: {ok}/{tot}"
+    return ok, tot
+
+
 def main():
     results = [
         test_tiktoken_parity(), test_streaming(), test_decode_and_buffers(),
@@ -2140,6 +2180,7 @@ def main():
         test_early_exit_right_truncation_parity(),
         test_hf_edge_cases(), test_unicode16_parity(), test_multibyte_cold_paths(),
         test_str_conversion_edges(), test_long_pieces(), test_int_objects(),
+        test_long_document_splits(),
     ]
     ok = sum(a for a, _ in results); tot = sum(b for _, b in results)
     print("\n" + "=" * 52)

@@ -150,6 +150,37 @@ pub enum PretokStage {
     WhitespaceSplit,
 }
 
+/// A cut before `b[p]` where `b[p - 1] == b'\n'` and `b[p]` is an ASCII letter.
+/// That is a chunk boundary in every `nl_letter_splittable` pipeline, but the
+/// text before it is encoded on its own only when that newline is a whitespace
+/// run by itself: at the end of input GPT-2's `\s+(?!\S)` takes `"\n\n"` (or
+/// `" \n"`) whole, while before a letter it leaves the last `'\n'` to `\s+`.
+/// So the character before the newline must not be whitespace.
+#[inline]
+pub(crate) fn nl_letter_cut(b: &[u8], p: usize) -> bool {
+    if p == 0 || p >= b.len() || b[p - 1] != b'\n' || !b[p].is_ascii_alphabetic() {
+        return false;
+    }
+    if p == 1 {
+        return true;
+    }
+    let c = b[p - 2];
+    if c < 0x80 {
+        return c > b' ';
+    }
+    // Last character before the newline; reject anything that is not a
+    // complete, non-whitespace character.
+    let end = p - 1;
+    let mut start = end - 1;
+    while start > 0 && end - start < 4 && (b[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    match std::str::from_utf8(&b[start..end]).ok().and_then(|t| t.chars().next_back()) {
+        Some(ch) => !ch.is_whitespace() && !matches!(ch, '\u{180E}' | '\u{200B}' | '\u{FEFF}'),
+        None => false,
+    }
+}
+
 /// Composable HF pre-tokenizer pipeline.
 #[derive(Clone, Debug)]
 pub struct PretokPipe {
@@ -1464,7 +1495,7 @@ impl PretokPipe {
                     while i < lim {
                         if let Some(rel) = memchr::memchr(b'\n', &bytes[i..lim]) {
                             let p = i + rel + 1;
-                            if p < n && bytes[p].is_ascii_alphabetic() {
+                            if nl_letter_cut(bytes, p) {
                                 end = p;
                                 break;
                             }
@@ -1696,6 +1727,43 @@ mod tests {
             out.push(String::from_utf8_lossy(b).into_owned());
         });
         out
+    }
+
+    /// Long text is chunked in ~8 KiB windows cut at `\n` + letter. Every window
+    /// must give exactly the chunks of the whole text, also where the newline
+    /// ends a longer whitespace run (Falcon: `''\n\nfrom` is `''`,`\n`,`\n`,`from`).
+    #[test]
+    fn slice_windows_match_whole_text() {
+        let falcon = json!({"type": "Sequence", "pretokenizers": [
+            {"type": "Punctuation", "behavior": "Contiguous"},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            {"type": "Digits", "individual_digits": false},
+            {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated", "invert": false}]});
+        let gpt2 = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true});
+        let tails = ["x = ''\n\nfrom", "end.\n\nThe", "a \nb", "a\t\nB", "a\r\nb", "a\u{a0}\nb",
+                     "a\u{3000}\nb", "a\nb", "1\nx", "\u{4e2d}\nA", "a\n\n\nb", "x\u{85}\ny"];
+        for cfg in [falcon, gpt2] {
+            let pipe = PretokPipe::from_json(&cfg).unwrap().unwrap();
+            assert!(pipe.is_nl_letter_splittable());
+            let mut seed = 7u64;
+            let mut text = String::new();
+            while text.len() < 200_000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                text.push_str(tails[(seed >> 33) as usize % tails.len()]);
+                text.push_str(&" filler words, 123".repeat((seed >> 40) as usize % 7));
+            }
+            let whole = pipe.chunk_ranges(&text);
+            let mut streamed = Vec::new();
+            let mut ps = PipeScratch::default();
+            pipe.for_each_slice_spans(&text, &mut ps, |sp| streamed.extend_from_slice(sp));
+            assert_eq!(streamed, whole);
+        }
+        // the cut rule itself
+        assert!(nl_letter_cut(b"a\nb", 2));
+        assert!(nl_letter_cut("\u{4e2d}\nb".as_bytes(), 4));
+        for t in ["a\n\nb", "a \nb", "a\r\nb", "a\u{a0}\nb", "a\u{3000}\nb", "a\u{85}\nb", "a\n1"] {
+            assert!(!nl_letter_cut(t.as_bytes(), t.len() - 1), "{t:?}");
+        }
     }
 
     #[test]
