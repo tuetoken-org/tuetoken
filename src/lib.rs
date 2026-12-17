@@ -1896,6 +1896,78 @@ enum PyText {
     Wide(WideStr),
 }
 
+/// A Han letter in the basic CJK block ends before these punctuation
+/// characters in every BlockScan grammar. A following word may consume
+/// the punctuation as its prefix, so keep the punctuation on the right.
+#[inline]
+fn han_boundary(left: u32, right: u32) -> bool {
+    matches!(right, 0x3001 | 0x3002 | 0xff01 | 0xff0c | 0xff1f)
+        && (0x4e00..=0x9fff).contains(&left)
+}
+
+/// Bounded UTF-8 search. Both codepoints are exactly three bytes. Even
+/// unvalidated input must contain two complete characters at a cut.
+fn han_cut(b: &[u8], target: usize, lim: usize) -> Option<usize> {
+    let end = lim.min(target + 256).min(b.len().saturating_sub(2));
+    (target.max(3)..end).find(|&p| {
+        if !matches!(b[p], 0xe3 | 0xef) {
+            return false;
+        }
+        let Ok(pair) = std::str::from_utf8(&b[p - 3..p + 3]) else { return false };
+        let mut chars = pair.chars();
+        match (chars.next(), chars.next()) {
+            (Some(l), Some(r)) => han_boundary(l as u32, r as u32),
+            _ => false,
+        }
+    })
+}
+
+/// Additional cuts for BlockScan's Word, Generic and CamelCase grammars.
+/// After an ASCII letter or digit a comma, colon or double quote starts a
+/// new chunk (unlike the apostrophe in contractions). A single space between
+/// an ASCII lowercase letter and a letter starts the next word. A digit
+/// cannot be a prefix of a word in any of the three grammars. Ending
+/// its number run at an ASCII letter preserves the digit-group phase.
+/// For deferred normalization keep an ASCII guard after the first
+/// character of the next word as well.
+/// Bound the scalar search so unsplittable input keeps the fast newline scan.
+#[inline]
+fn block_cut<T: Copy + Into<u32>>(u: &[T], target: usize, lim: usize) -> Option<usize> {
+    let end = lim.min(target + 256).min(u.len().saturating_sub(2));
+    for i in target..end {
+        let cur = u[i].into();
+        // Fixed-width Python code units (u16 or u32).
+        if cur > 255 && han_boundary(u[i - 1].into(), cur) {
+            return Some(i);
+        }
+        if cur < 128 && (cur as u8).is_ascii_alphabetic() {
+            let prev = u[i - 1].into();
+            if prev < 128 && (prev as u8).is_ascii_digit() && u[i + 1].into() < 128 {
+                return Some(i);
+            }
+            continue;
+        }
+        if cur >= 128 || !matches!(cur as u8, b' ' | b'"' | b',' | b':') {
+            continue;
+        }
+        let prev = u[i - 1].into();
+        if prev >= 128 || u[i + 1].into() >= 128 {
+            continue;
+        }
+        if cur as u8 == b' ' {
+            if (prev as u8).is_ascii_lowercase()
+                && (u[i + 1].into() as u8).is_ascii_alphabetic()
+                && u[i + 2].into() < 128
+            {
+                return Some(i);
+            }
+        } else if (prev as u8).is_ascii_alphanumeric() {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// The code units of a non-ASCII `str`; `_obj` keeps the (immutable) string
 /// and therefore `data` alive.
 struct WideStr {
@@ -2007,8 +2079,8 @@ impl WideStr {
         }
     }
 
-    /// Proven chunk boundaries (`'\n'` followed by ASCII letter) in native code
-    /// units, matching `Tokenizer::split_points` on the transcoded UTF-8.
+    /// Exact BlockScan chunk boundaries in native code units. Only used
+    /// for the identity-normalized, streaming BlockScan path.
     fn split_points(&self, seg: usize) -> Vec<usize> {
         fn find<T: Copy + Into<u32>>(u: &[T], seg: usize) -> Vec<usize> {
             let n = u.len();
@@ -2016,9 +2088,9 @@ impl WideStr {
             let mut target = seg;
             while target < n {
                 let lim = (target + seg).min(n);
-                let mut found = None;
+                let mut found = block_cut(u, target.max(1), lim);
                 let mut i = target.max(1);
-                while i < lim {
+                while found.is_none() && i < lim {
                     let prev: u32 = u[i - 1].into();
                     let cur: u32 = u[i].into();
                     if prev == b'\n' as u32 && cur < 128 && (cur as u8).is_ascii_alphabetic() {
@@ -6246,10 +6318,10 @@ impl Tokenizer {
                 if ustop == 0 {
                     continue;
                 }
-                // Preserve exact look-ahead for split segments (`\s+(?!\S)` in GPT-2):
-                // `split_points` guarantees `w[b0]` is an ASCII letter when `b0 < w.len`.
+                // Newline cuts need a letter for GPT-2 whitespace look-ahead.
+                // At a block_cut, terminate the alphanumeric with a space.
                 if seg && b0 < w.len {
-                    ubuf.push(b'a');
+                    ubuf.push(if ubuf.last() == Some(&b'\n') { b'a' } else { b' ' });
                 }
                 let ulen = ubuf.len() - uoff;
                 if ulen > u32::MAX as usize {
@@ -6299,7 +6371,7 @@ impl Tokenizer {
                     continue;
                 }
                 need_utf8_check = false;
-                // SAFETY: `trusted` or validated immediately above; `split_points_unicode`
+                // SAFETY: `trusted` or validated immediately above; `split_points`
                 // cuts strictly on ASCII char boundaries.
                 let sub = unsafe { std::str::from_utf8_unchecked(&d[start..stop]) };
                 if let std::borrow::Cow::Owned(norm_s) = self.normalizer.apply(sub) {
@@ -6318,7 +6390,8 @@ impl Tokenizer {
                         continue;
                     }
                     if seg && stop < n {
-                        ubuf.push(b'a');
+                        // Each cut is before an ASCII byte.
+                        ubuf.push(d[stop]);
                     }
                     let ulen = ubuf.len() - uoff;
                     if ulen > u32::MAX as usize {
@@ -6609,7 +6682,7 @@ impl Tokenizer {
 
     /// True when whole-document serial normalization can be deferred to parallel
     /// per-segment normalization inside workers (sound for pure NFC/NFD/NFKC/NFKD
-    /// cut at `split_points_unicode` ASCII boundaries).
+    /// cut at `split_points` ASCII boundaries).
     #[inline(always)]
     fn parallel_unicode_norm(&self) -> bool {
         self.normalizer.is_unicode_only() && self.splittable() && self.sp_fast_meta == SpFastMeta::None
@@ -6698,59 +6771,29 @@ impl Tokenizer {
         pts
     }
 
+    /// Exact cut points for one long document. Only BlockScan (`block`) allows
+    /// block_cut and han_cut; every pipeline also cuts before an ASCII letter
+    /// that follows '\n'. For deferred Unicode normalization (`unicode`) the byte
+    /// after the letter must be ASCII or absent to rule out combining marks.
     /// `isolated`: each segment is encoded on its own (pre-tokenizer pipelines),
-    /// so only cuts after a lone newline are exact (`pretok_pipe::nl_letter_cut`).
+    /// so a newline cut is exact only after a lone '\n' (`pretok_pipe::nl_letter_cut`);
     /// BlockScan segments scan the whole buffer and keep their look-ahead.
-    fn split_points(b: &[u8], seg: usize, isolated: bool) -> Vec<usize> {
+    fn split_points(b: &[u8], seg: usize, block: bool, unicode: bool, isolated: bool) -> Vec<usize> {
         let n = b.len();
         let mut pts = vec![0usize];
         let mut target = seg;
         while target < n {
             let lim = (target + seg).min(n);
-            let mut found = None;
+            let mut found = if block { block_cut(b, target.max(1), lim) } else { None };
+            if block && !unicode && found.is_none() {
+                found = han_cut(b, target, lim);
+            }
             let mut i = target.max(1) - 1;
-            while i + 1 < lim {
+            while found.is_none() && i + 1 < lim {
                 if let Some(rel) = memchr::memchr(b'\n', &b[i..lim - 1]) {
                     let p = i + rel + 1;
-                    if if isolated { pretok_pipe::nl_letter_cut(b, p) } else { b[p].is_ascii_alphabetic() } {
-                        found = Some(p);
-                        break;
-                    }
-                    i = p;
-                } else {
-                    break;
-                }
-            }
-            match found {
-                Some(p) => {
-                    pts.push(p);
-                    target = p + seg;
-                }
-                None => target = lim + 1,
-            }
-        }
-        pts.push(n);
-        pts
-    }
-
-    /// Split points guaranteed invariant under ALL four Unicode normalization forms
-    /// (NFC/NFD/NFKC/NFKD) AND exact chunk boundaries: `b[p-1] == '\n'`, `b[p]` is
-    /// ASCII alphabetic, and `b[p+1]` (if present) is ASCII (so no following
-    /// combining mark can compose with `b[p]`). `isolated` as in `split_points`.
-    fn split_points_unicode(b: &[u8], seg: usize, isolated: bool) -> Vec<usize> {
-        let n = b.len();
-        let mut pts = vec![0usize];
-        let mut target = seg;
-        while target < n {
-            let lim = (target + seg).min(n);
-            let mut found = None;
-            let mut i = target.max(1) - 1;
-            while i + 1 < lim {
-                if let Some(rel) = memchr::memchr(b'\n', &b[i..lim - 1]) {
-                    let p = i + rel + 1;
-                    if (if isolated { pretok_pipe::nl_letter_cut(b, p) } else { b[p].is_ascii_alphabetic() })
-                        && (p + 1 == n || b[p + 1] < 0x80)
-                    {
+                    let nl_cut = if isolated { pretok_pipe::nl_letter_cut(b, p) } else { b[p].is_ascii_alphabetic() };
+                    if nl_cut && (!unicode || p + 1 == n || b[p + 1] < 0x80) {
                         found = Some(p);
                         break;
                     }
@@ -6891,13 +6934,14 @@ impl Tokenizer {
                     for w in pts.windows(2) {
                         items.push((i as u32, w[0], w[1], true));
                     }
-                } else if defer_norm {
-                    let pts = Self::split_points_unicode(b, seg_bytes, self.fast_pretok == FastPretok::Pipe);
-                    for w in pts.windows(2) {
-                        items.push((i as u32, w[0], w[1], true));
-                    }
                 } else {
-                    let pts = Self::split_points(b, seg_bytes, self.fast_pretok == FastPretok::Pipe);
+                    let pts = Self::split_points(
+                        b,
+                        seg_bytes,
+                        self.fast_pretok == FastPretok::BlockScan,
+                        defer_norm,
+                        self.fast_pretok == FastPretok::Pipe,
+                    );
                     for w in pts.windows(2) {
                         items.push((i as u32, w[0], w[1], true));
                     }
@@ -6924,7 +6968,7 @@ impl Tokenizer {
 
     /// Encode one item into `s.out` (appends). An item of an unvalidated
     /// document is validated first (it is about to be read anyway); false if it
-    /// is not valid UTF-8. Items split a document only before an ASCII byte, so
+    /// is not valid UTF-8. Cuts are at ASCII or verified character boundaries, so
     /// the document is valid iff every item is.
     #[inline]
     fn encode_item(&self, norm: &[std::borrow::Cow<'_, [u8]>], trusted: &[bool], item: (u32, usize, usize, bool), s: &mut Scratch) -> bool {
@@ -6978,7 +7022,7 @@ impl Tokenizer {
             return true;
         }
         if self.parallel_unicode_norm() {
-            // SAFETY: trusted or validated immediately above; `split_points_unicode`
+            // SAFETY: trusted or validated immediately above; `split_points`
             // cuts strictly on ASCII char boundaries.
             let sub = unsafe { std::str::from_utf8_unchecked(&d[a..b]) };
             let norm_sub = self.normalizer.apply(sub);
@@ -7257,7 +7301,7 @@ impl Tokenizer {
         let ntask = macros.len();
         if ntask <= 1 {
             // Very rare: single huge document with no safe separator cuts -> fall back
-            // to `encode_src_t` so `split_points` parallelizes across `\n[A-Za-z]`.
+            // to `encode_src_t` so `split_points` can find safe in-document cuts.
             let docs: Vec<Src<'_>> = split_on(raw, sep, num_threads)
                 .into_iter()
                 .map(|(a, b)| {
@@ -12810,7 +12854,7 @@ mod long_merge_tests {
             by_right.entry(y).or_default().push(x);
             list.push((x, y, z));
         }
-        let rank = |a: u32, b: u32| unsafe { t.map.lookup_rank(a, b) };
+        let rank = |a: u32, b: u32| t.map.lookup_rank(a, b);
         let mut out = Vec::new();
         for &(x, y, z) in &list {
             let r = rank(x, y);
@@ -12995,7 +13039,7 @@ mod split_point_tests {
         };
         for seg in [64usize, 1000, 65_536] {
             for unicode in [false, true] {
-                let split = |iso| if unicode { Tokenizer::split_points_unicode(b, seg, iso) } else { Tokenizer::split_points(b, seg, iso) };
+                let split = |iso| Tokenizer::split_points(b, seg, false, unicode, iso);
                 let strict = split(true);
                 assert!(strict.len() > 2, "no cuts at seg {seg}");
                 for &p in &strict[1..strict.len() - 1] {

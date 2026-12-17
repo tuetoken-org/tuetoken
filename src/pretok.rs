@@ -812,6 +812,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn block_cuts_preserve_every_grammar() {
+        let mut seed = 41u64;
+        for tail in ["alpha Bravo", "123,456", "key\":true", "word:value",
+                     "0abbr", "1234AbC", "1111111zzz", "x9Ab1ab"] {
+            for _ in 0..1000 {
+                let t = format!("{}{}{}", random_text(&mut seed), tail, random_text(&mut seed));
+                let b = t.as_bytes();
+                let mut cuts = Vec::new();
+                let mut start = 1;
+                while let Some(p) = crate::block_cut(b, start, b.len()) {
+                    cuts.push(p);
+                    start = p + 1;
+                }
+                assert!(!cuts.is_empty());
+                for &k in &KINDS {
+                    let mut pos = 0;
+                    for &p in &cuts {
+                        while pos < p {
+                            let end = slow_chunk_end(k, b, pos);
+                            assert_eq!(end, slow_chunk_end(k, &b[..p], pos), "{} {t:?} {p}", k_name(k));
+                            pos = end;
+                        }
+                        assert_eq!(pos, p, "{} {t:?}", k_name(k));
+                    }
+                }
+            }
+        }
+        // A non-ASCII unit whose low byte looks like punctuation must not match.
+        assert_eq!(crate::block_cut(&[97u16, 0x122, 65, 66], 1, 4), None);
+        assert_eq!(crate::block_cut(&[97u32, 32, 65, 66], 1, 4), Some(1));
+        assert_eq!(crate::block_cut(&[49u16, 97, 98, 99], 1, 4), Some(1));
+        assert_eq!(crate::block_cut(&[0x131u32, 97, 98, 99], 1, 4), None);
+        assert_eq!(crate::block_cut(&[49u16, 97, 0x301, 99], 1, 4), None);
+    }
+
+    #[test]
+    fn han_cuts_preserve_every_grammar() {
+        for punct in ['、', '。', '！', '，', '？'] {
+            let text = format!(" foo'LL三{punct}字 123");
+            let b = text.as_bytes();
+            let cut = text.find(punct).unwrap();
+            assert_eq!(crate::han_cut(b, 1, b.len()), Some(cut));
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let pos = wide.iter().position(|&x| x == punct as u16).unwrap();
+            assert_eq!(crate::block_cut(&wide, 1, wide.len()), Some(pos));
+            for &k in &KINDS {
+                let mut i = 0;
+                while i < cut {
+                    let end = slow_chunk_end(k, b, i);
+                    assert_eq!(end, slow_chunk_end(k, &b[..cut], i));
+                    i = end;
+                }
+                assert_eq!(i, cut);
+            }
+        }
+        for t in ["。。", "字字", "字？"] {
+            let expect = if t == "字？" { Some(3) } else { None };
+            assert_eq!(crate::han_cut(t.as_bytes(), 1, t.len()), expect);
+        }
+        assert_eq!(crate::han_cut(b"\xe4\xff\x80\xe3\x80\x82", 1, 6), None);
+    }
+
     fn k_name(k: Pretok) -> String {
         match k {
             Pretok::Word(i) => format!("Word({i})"),
