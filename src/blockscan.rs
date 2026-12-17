@@ -663,7 +663,7 @@ impl Simd for Avx512 {
         use std::arch::x86_64::*;
         // Register-to-register `vpcompressd` (1-2 uops, single-cycle throughput
         // on Zen 4 & Ice Lake, unlike memory-dest compressstore which is ~25c
-        // microcode!) + unconditional 64B store (fits well inside SCAN_SLACK=80).
+        // microcode!) + unconditional 64B store (fits inside SCAN_SLACK).
         // Zero 8 KiB POS32 L1d lookup table traffic!
         let ramp = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
         let c16 = _mm512_set1_epi32(16);
@@ -739,7 +739,7 @@ impl Simd for Avx512Vbmi2 {
         let dst = op.add(k);
         // Unconditional 32-lane disjoint store covers ~99.5% of blocks (both
         // English/code and German) with zero 50/50 `cnt > 16` misprediction,
-        // and fits safely inside SCAN_SLACK=80.
+        // and fits inside SCAN_SLACK (see there for the bound).
         let lo0 = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(comp));
         let lo1 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(comp));
         _mm512_storeu_si512(dst as *mut _, _mm512_add_epi32(lo0, vbase));
@@ -2223,7 +2223,12 @@ static POS8: [[u8; 8]; 256] = {
 };
 
 /// Slack `Scan::fill` needs past `limit` in its output buffer.
-pub const SCAN_SLACK: usize = 80;
+/// Room past `limit` that `fill` may write. A block starts with `k < limit`
+/// and emits at most 65 ends, but in the slow-block path `extract_ends` can
+/// run again with `k` up to `limit + 62`; the AVX-512 VBMI2 extractor then
+/// stores 32 lanes unconditionally (up to index `limit + 93`). The others write
+/// at most 16 lanes past their final `k`.
+pub const SCAN_SLACK: usize = 128;
 
 /// Resumable batch scanner: appends chunk END positions (u32) of many blocks
 /// to one buffer, so the consumer runs one long loop per batch. Also tracks
@@ -2804,6 +2809,8 @@ mod tests {
             .collect()
     }
 
+    const GUARD: u32 = 0xDEAD_BEEF;
+
     fn check(t: &str) {
         let b = t.as_bytes();
         for &kind in &KINDS {
@@ -2819,11 +2826,14 @@ mod tests {
             assert!(got == want, "{kind:?} {}", first_diff(&got, &want, b));
             for lim in [7usize, 512] {
                 let mut sc = Scan::new(0);
-                let mut out = vec![0u32; lim + SCAN_SLACK];
+                // guard zone past the documented slack: any write there is an overflow
+                let mut buf = vec![GUARD; lim + SCAN_SLACK + 256];
                 let mut got3 = Vec::new();
                 let mut a = 0usize;
                 loop {
-                    let k = sc.fill(kind, b, b.len(), &mut out, 0, lim);
+                    let (out, guard) = buf.split_at_mut(lim + SCAN_SLACK);
+                    let k = sc.fill(kind, b, b.len(), out, 0, lim);
+                    assert!(guard.iter().all(|&x| x == GUARD), "Scan[{lim}] {kind:?} wrote past limit + SCAN_SLACK on {t:?}");
                     if k == 0 { break; }
                     for &e in &out[..k] { got3.push((a, e as usize)); a = e as usize; }
                 }
@@ -2903,6 +2913,25 @@ mod tests {
                 let tail_len = (lcg(&mut seed) % 90) as usize;
                 let tail: String = (0..tail_len).map(|i| (b'0' + (i % 10) as u8) as char).collect();
                 check(&format!("{pre}{digits}{sep}{tail}{sep}{digits}"));
+            }
+        }
+    }
+
+    /// Blocks where (nearly) every byte ends a pre-token, with a non-ASCII
+    /// character at every offset so the block takes the slow path after many
+    /// ends: the output must stay inside `limit + SCAN_SLACK`.
+    #[test]
+    fn block_scan_dense_ends_stay_in_slack() {
+        const DENSE: &[&str] = &["0123456789", "1,2,3,4,5,", "a.b.c.d.", "\n\n\n", "1a2b3c", "!a!b"];
+        const ODD: &[&str] = &["漢", "é", "\u{a0}", "٣", "\u{2028}"];
+        for d in DENSE {
+            let run: String = d.repeat(64 / d.len() + 2);
+            for o in ODD {
+                for off in 0..72usize {
+                    let pre: String = "x".repeat(off % 9);
+                    let (l, r) = run.split_at(off.min(run.len()));
+                    check(&format!("{pre}{l}{o}{r}{run}{o}{run}"));
+                }
             }
         }
     }
