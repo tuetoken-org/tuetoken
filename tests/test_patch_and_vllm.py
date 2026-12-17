@@ -322,6 +322,82 @@ def test_vllm_plugin_register_and_env_toggle(monkeypatch):
     assert is_transformers_patched() is True
 
 
+def test_apply_chat_template_tokenize_uses_fast_path(monkeypatch):
+    # transformers 5.2x calls the tokenizer with sanitize_control_tokens=False
+    # from apply_chat_template(tokenize=True); that must not force the slow path.
+    model_dir = _find_cached_model_dir("*Qwen2.5*") or _find_cached_model_dir("*SmolLM2*")
+    if model_dir is None:
+        pytest.skip("No cached BPE model found")
+    ref = HFAutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    if not getattr(ref, "chat_template", None):
+        pytest.skip("model has no chat template")
+    patch_transformers()
+    tok = HFAutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    msgs = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "Real-time café, 日本語 🚀 " * 50 + str(ref.eos_token or "")},
+    ]
+    want = ref.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, return_dict=False)
+
+    calls = []
+    backend = tok._tokenizer
+    for name in ("encode", "encode_batch"):
+        if hasattr(backend, name):
+            orig = getattr(backend, name)
+
+            def spy(*a, _orig=orig, _name=name, **k):
+                calls.append(_name)
+                return _orig(*a, **k)
+
+            try:
+                monkeypatch.setattr(backend, name, spy)
+            except (AttributeError, TypeError):
+                pytest.skip("cannot spy on the backend tokenizer")
+    got = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, return_dict=False)
+    assert got == want
+    assert calls == [], f"apply_chat_template fell back to the HF backend: {calls}"
+    # An explicit False keeps exact parity on a plain call.
+    try:
+        want_s = ref(ref.apply_chat_template(msgs, tokenize=False), add_special_tokens=False, sanitize_control_tokens=False)
+    except TypeError:
+        return  # older transformers without the argument
+    got_s = tok(tok.apply_chat_template(msgs, tokenize=False), add_special_tokens=False, sanitize_control_tokens=False)
+    assert got_s["input_ids"] == want_s["input_ids"]
+
+
+def test_vllm_plugin_registers_renderer(monkeypatch):
+    # vLLM >= 0.35 refuses to start `--tokenizer-mode tuetoken` unless a
+    # renderer is registered under the same mode name.
+    class FakeRendererRegistry:
+        def __init__(self):
+            self.renderers = {"hf": ("vllm.renderers.hf", "HfRenderer")}
+            self.calls = 0
+
+        def register(self, renderer_mode, module, class_name):
+            self.calls += 1
+            self.renderers[renderer_mode] = (module, class_name)
+
+    reg = FakeRendererRegistry()
+    mods = {name: types.ModuleType(name) for name in ("vllm", "vllm.tokenizers", "vllm.renderers", "vllm.renderers.registry")}
+    mods["vllm.tokenizers"].TokenizerRegistry = type("R", (), {"tokenizers": {}, "register": classmethod(lambda cls, **kw: None)})
+    mods["vllm.renderers.registry"].RENDERER_REGISTRY = reg
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delenv("VLLM_USE_TUETOKEN", raising=False)
+    monkeypatch.delenv("TUETOKEN_PATCH_TRANSFORMERS", raising=False)
+    _vllm.register()
+    _vllm.register()
+    assert reg.renderers["tuetoken"] == reg.renderers["hf"]
+    assert reg.calls == 1
+
+
+def test_vllm_real_renderer_registry():
+    registry = pytest.importorskip("vllm.renderers.registry")
+    _vllm.register()
+    hf = registry.RENDERER_REGISTRY.load_renderer_cls("hf")
+    assert registry.RENDERER_REGISTRY.load_renderer_cls("tuetoken") is hf
+
+
 def test_vllm_tokenizer_mode_loader():
     model_dir = _find_cached_model_dir("*Qwen2.5*") or _find_cached_model_dir("*SmolLM2*")
     if model_dir is None:

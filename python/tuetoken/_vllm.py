@@ -111,6 +111,16 @@ def register() -> None:
     except Exception as exc:
         logger.debug("Skipping tuetoken TokenizerRegistry registration: %s", exc)
 
+    # vLLM >= 0.35 also looks up a renderer (chat template + tokenization) by
+    # the tokenizer mode; ours returns a CachedHfTokenizer, so use the HF one.
+    try:
+        from vllm.renderers.registry import RENDERER_REGISTRY
+
+        if "tuetoken" not in RENDERER_REGISTRY.renderers:
+            RENDERER_REGISTRY.register("tuetoken", "vllm.renderers.hf", "HfRenderer")
+    except Exception as exc:
+        logger.debug("Skipping tuetoken RendererRegistry registration: %s", exc)
+
     # 2. If explicitly requested via env var, activate the process-global HF +
     #    DecodeStream patch so every HF-backed mode gets tuetoken automatically.
     if _env_enabled("VLLM_USE_TUETOKEN", "TUETOKEN_PATCH_TRANSFORMERS"):
