@@ -1,0 +1,462 @@
+{
+ "meta": {
+  "cpu": "AMD EPYC 7K62 48-Core Processor",
+  "machine": "x86_64",
+  "threads": 10,
+  "python": "3.12.16",
+  "mb": 20.0,
+  "runs": 3,
+  "encoding": "o200k_base",
+  "versions": {
+   "tuetoken": "0.1.14",
+   "tiktoken": "0.14.0",
+   "hf": "1.0.1"
+  }
+ },
+ "languages": {
+  "en": {
+   "tuetoken": {
+    "1": {
+     "lists": {
+      "first": 142.7,
+      "repeat": 254.8,
+      "decode": 565.0
+     },
+     "arrays": {
+      "first": 172.1,
+      "repeat": 369.3
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 732.7,
+      "repeat": 1587.3,
+      "decode": 1658.4
+     },
+     "arrays": {
+      "first": 851.9,
+      "repeat": 2528.1
+     }
+    }
+   },
+   "tiktoken": {
+    "1": {
+     "lists": {
+      "first": 13.6,
+      "repeat": 13.0,
+      "decode": 87.9
+     },
+     "arrays": {
+      "first": 12.6,
+      "repeat": 14.4
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 44.6,
+      "repeat": 38.5,
+      "decode": 51.9
+     },
+     "arrays": {
+      "first": 33.5,
+      "repeat": 51.7
+     }
+    }
+   },
+   "hf": {
+    "1": {
+     "lists": {
+      "first": 43.4,
+      "repeat": 44.5,
+      "decode": 114.2
+     },
+     "arrays": {
+      "first": 74.5,
+      "repeat": 85.9
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 83.3,
+      "repeat": 78.6,
+      "decode": 116.3
+     },
+     "arrays": {
+      "first": 334.7,
+      "repeat": 515.7
+     }
+    }
+   }
+  },
+  "de": {
+   "tuetoken": {
+    "1": {
+     "lists": {
+      "first": 73.0,
+      "repeat": 210.0,
+      "decode": 480.4
+     },
+     "arrays": {
+      "first": 84.5,
+      "repeat": 294.0
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 383.4,
+      "repeat": 1250.9,
+      "decode": 1675.1
+     },
+     "arrays": {
+      "first": 423.2,
+      "repeat": 2073.1
+     }
+    }
+   },
+   "tiktoken": {
+    "1": {
+     "lists": {
+      "first": 9.9,
+      "repeat": 9.8,
+      "decode": 82.8
+     },
+     "arrays": {
+      "first": 9.4,
+      "repeat": 10.5
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 35.5,
+      "repeat": 31.4,
+      "decode": 39.1
+     },
+     "arrays": {
+      "first": 30.7,
+      "repeat": 41.9
+     }
+    }
+   },
+   "hf": {
+    "1": {
+     "lists": {
+      "first": 26.2,
+      "repeat": 26.3,
+      "decode": 94.1
+     },
+     "arrays": {
+      "first": 37.0,
+      "repeat": 38.6
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 61.4,
+      "repeat": 65.8,
+      "decode": 96.7
+     },
+     "arrays": {
+      "first": 200.8,
+      "repeat": 308.5
+     }
+    }
+   }
+  },
+  "ru": {
+   "tuetoken": {
+    "1": {
+     "lists": {
+      "first": 68.6,
+      "repeat": 195.8,
+      "decode": 426.3
+     },
+     "arrays": {
+      "first": 73.2,
+      "repeat": 236.2
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 350.3,
+      "repeat": 1558.8,
+      "decode": 668.9
+     },
+     "arrays": {
+      "first": 369.9,
+      "repeat": 1783.3
+     }
+    }
+   },
+   "tiktoken": {
+    "1": {
+     "lists": {
+      "first": 10.6,
+      "repeat": 10.9,
+      "decode": 105.5
+     },
+     "arrays": {
+      "first": 10.1,
+      "repeat": 11.4
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 53.3,
+      "repeat": 50.9,
+      "decode": 70.0
+     },
+     "arrays": {
+      "first": 36.9,
+      "repeat": 60.4
+     }
+    }
+   },
+   "hf": {
+    "1": {
+     "lists": {
+      "first": 26.5,
+      "repeat": 27.6,
+      "decode": 97.6
+     },
+     "arrays": {
+      "first": 32.1,
+      "repeat": 34.4
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 80.8,
+      "repeat": 93.4,
+      "decode": 98.2
+     },
+     "arrays": {
+      "first": 166.6,
+      "repeat": 286.5
+     }
+    }
+   }
+  },
+  "ar": {
+   "tuetoken": {
+    "1": {
+     "lists": {
+      "first": 83.6,
+      "repeat": 206.0,
+      "decode": 497.2
+     },
+     "arrays": {
+      "first": 92.2,
+      "repeat": 261.0
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 409.0,
+      "repeat": 1663.1,
+      "decode": 682.3
+     },
+     "arrays": {
+      "first": 405.2,
+      "repeat": 1731.1
+     }
+    }
+   },
+   "tiktoken": {
+    "1": {
+     "lists": {
+      "first": 11.2,
+      "repeat": 11.4,
+      "decode": 104.8
+     },
+     "arrays": {
+      "first": 10.8,
+      "repeat": 12.0
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 49.6,
+      "repeat": 45.7,
+      "decode": 86.9
+     },
+     "arrays": {
+      "first": 36.8,
+      "repeat": 57.7
+     }
+    }
+   },
+   "hf": {
+    "1": {
+     "lists": {
+      "first": 29.7,
+      "repeat": 31.2,
+      "decode": 93.2
+     },
+     "arrays": {
+      "first": 39.5,
+      "repeat": 43.5
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 75.0,
+      "repeat": 88.2,
+      "decode": 96.5
+     },
+     "arrays": {
+      "first": 176.9,
+      "repeat": 308.8
+     }
+    }
+   }
+  },
+  "zh": {
+   "tuetoken": {
+    "1": {
+     "lists": {
+      "first": 47.9,
+      "repeat": 48.3,
+      "decode": 293.2
+     },
+     "arrays": {
+      "first": 51.6,
+      "repeat": 52.2
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 247.3,
+      "repeat": 267.2,
+      "decode": 661.6
+     },
+     "arrays": {
+      "first": 258.4,
+      "repeat": 267.5
+     }
+    }
+   },
+   "tiktoken": {
+    "1": {
+     "lists": {
+      "first": 7.8,
+      "repeat": 7.7,
+      "decode": 73.5
+     },
+     "arrays": {
+      "first": 7.9,
+      "repeat": 8.7
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 37.6,
+      "repeat": 33.7,
+      "decode": 42.3
+     },
+     "arrays": {
+      "first": 33.9,
+      "repeat": 52.4
+     }
+    }
+   },
+   "hf": {
+    "1": {
+     "lists": {
+      "first": 16.1,
+      "repeat": 16.0,
+      "decode": 78.1
+     },
+     "arrays": {
+      "first": 20.9,
+      "repeat": 20.7
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 49.2,
+      "repeat": 47.5,
+      "decode": 79.4
+     },
+     "arrays": {
+      "first": 144.1,
+      "repeat": 184.5
+     }
+    }
+   }
+  },
+  "ja": {
+   "tuetoken": {
+    "1": {
+     "lists": {
+      "first": 55.0,
+      "repeat": 51.6,
+      "decode": 377.9
+     },
+     "arrays": {
+      "first": 59.0,
+      "repeat": 55.5
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 287.6,
+      "repeat": 298.9,
+      "decode": 684.7
+     },
+     "arrays": {
+      "first": 303.4,
+      "repeat": 298.0
+     }
+    }
+   },
+   "tiktoken": {
+    "1": {
+     "lists": {
+      "first": 7.9,
+      "repeat": 7.7,
+      "decode": 87.7
+     },
+     "arrays": {
+      "first": 7.8,
+      "repeat": 8.7
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 42.6,
+      "repeat": 37.4,
+      "decode": 43.9
+     },
+     "arrays": {
+      "first": 37.3,
+      "repeat": 59.4
+     }
+    }
+   },
+   "hf": {
+    "1": {
+     "lists": {
+      "first": 18.4,
+      "repeat": 17.8,
+      "decode": 89.2
+     },
+     "arrays": {
+      "first": 23.4,
+      "repeat": 24.0
+     }
+    },
+    "10": {
+     "lists": {
+      "first": 55.5,
+      "repeat": 54.1,
+      "decode": 91.6
+     },
+     "arrays": {
+      "first": 159.1,
+      "repeat": 206.4
+     }
+    }
+   }
+  }
+ }
+}
