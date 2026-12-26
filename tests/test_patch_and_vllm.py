@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+import huggingface_hub
 import tokenizers
 import transformers
 from transformers import AutoTokenizer as HFAutoTokenizer
@@ -27,7 +28,7 @@ from tuetoken import _vllm
 
 
 def _find_cached_model_dir(pattern: str) -> str | None:
-    root = os.path.expanduser("~/.cache/huggingface/hub")
+    root = huggingface_hub.constants.HF_HUB_CACHE
     matches = sorted(glob.glob(os.path.join(root, f"models--{pattern}", "snapshots", "*")))
     for d in matches:
         if os.path.isfile(os.path.join(d, "tokenizer.json")) and os.path.isfile(
@@ -153,10 +154,12 @@ def test_patched_hf_parity_cached_models(label: str, model_dir: str):
         )
 
     # 5. DecodeStream shim hits tuetoken Rust DecodeStream and reproduces exact text
+    # (streams of Whisper stay with the original, which keeps the timestamps)
+    whisper = patched._tue_auto._is_whisper
     stream_ids = ref.encode("Hello café 🚀 world! How are you?", add_special_tokens=False)
     ds = tokenizers.decoders.DecodeStream(skip_special_tokens=True)
     chunks = [ds.step(patched._tokenizer, tid) for tid in stream_ids]
-    assert ds._tue_stream is not None
+    assert (ds._tue_stream is None) is whisper
     assert "".join(c for c in chunks if c is not None) == ref.decode(
         stream_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
     )
@@ -164,7 +167,7 @@ def test_patched_hf_parity_cached_models(label: str, model_dir: str):
     # Also test DecodeStream with init ids prefix and batch list step
     ds_init = tokenizers.decoders.DecodeStream(ids=stream_ids[:2], skip_special_tokens=True)
     chunk_batch = ds_init.step(patched._tokenizer, stream_ids[2:])
-    assert ds_init._tue_stream is not None
+    assert (ds_init._tue_stream is None) is whisper
     assert chunk_batch is not None
 
 
@@ -205,7 +208,7 @@ def test_copy_and_deepcopy_keep_tuetoken_working():
 
     shallow = copy.copy(tok)
     deep = copy.deepcopy(tok)
-    unpickled_auto = pickle.loads(pickle.dumps(tok._tue_auto))
+    unpickled_auto = pickle.loads(pickle.dumps(tuetoken.AutoTokenizer.from_pretrained(model_dir)))
 
     # Include special tokens (<|im_start|>, eos_token) to verify deepcopy/pickle
     # preserves the Rust special-token table (used by vLLM's TokenizerPool).
@@ -251,8 +254,9 @@ def test_attach_tuetoken_on_existing_instance():
         pytest.skip("No cached BPE model found")
 
     tok = HFAutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-    assert getattr(tok, "_tue_auto", None) is None
     assert attach_tuetoken(tok) is True
+    assert not hasattr(tok, "_tue_auto")  # nothing changes without the patch
+    patch_transformers()
     assert tok._tue_auto is not None
 
 
