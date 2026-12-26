@@ -631,17 +631,33 @@ pub(crate) fn latin1_to_utf8_append(src: &[u8], dst: &mut Vec<u8>) {
 #[inline(always)]
 unsafe fn ucs2_to_utf8_neon(sp: *const u16, n: usize, o: &mut *mut u8, i: &mut usize) {
     use std::arch::aarch64::*;
+    let k7f = vdupq_n_u16(0x7F);
     let k_sm = vdupq_n_u16(0xF800);
     let k_sv = vdupq_n_u16(0xD800);
     let (mut op, mut idx) = (*o, *i);
     while idx + 16 <= n {
         let v0 = vld1q_u16(sp.add(idx));
         let v1 = vld1q_u16(sp.add(idx + 8));
-        if vmaxvq_u16(vorrq_u16(v0, v1)) < 0x80 {
+        // 4 bits per unit, set where it is not ASCII
+        let g = vcombine_u8(vmovn_u16(vcgtq_u16(v0, k7f)), vmovn_u16(vcgtq_u16(v1, k7f)));
+        let m = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(g))));
+        if m.count_ones() <= 8 {
             vst1q_u8(op, vcombine_u8(vmovn_u16(v0), vmovn_u16(v1)));
-            op = op.add(16);
-            idx += 16;
-            continue;
+            if m == 0 {
+                op = op.add(16);
+                idx += 16;
+                continue;
+            }
+            // an umlaut or a quote in ASCII text: write it, go on behind it
+            let tz = (m.trailing_zeros() >> 2) as usize;
+            match write_non_ascii_u32(*sp.add(idx + tz) as u32, idx + tz, op.add(tz)) {
+                Ok(len) => {
+                    op = op.add(tz + len);
+                    idx += tz + 1;
+                    continue;
+                }
+                Err(_) => break,
+            }
         }
         let sur = vorrq_u16(vceqq_u16(vandq_u16(v0, k_sm), k_sv), vceqq_u16(vandq_u16(v1, k_sm), k_sv));
         if vmaxvq_u16(sur) != 0 {
