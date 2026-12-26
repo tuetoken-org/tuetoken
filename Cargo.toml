@@ -7,6 +7,8 @@ edition = "2021"
 name = "tuetoken"
 # rlib so `cargo test` can build a test harness; cdylib for the Python wheel.
 crate-type = ["cdylib", "rlib"]
+# The comments of the Python classes are docstrings: their examples are Python.
+doctest = false
 
 [dependencies]
 # extension-module is enabled only for the wheel (via the `extension-module`

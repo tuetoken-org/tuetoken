@@ -245,8 +245,15 @@ unsafe fn units_fill_raw(dst: *mut u8, units: &[u16], kind: u8) {
 /// through CPython's decoder (U+FFFD replacement, exactly CPython's rules).
 #[inline]
 fn bytes_to_pystr<'py>(py: Python<'py>, buf: &[u8]) -> Bound<'py, PyString> {
+    valid_to_pystr(py, buf).unwrap_or_else(|| replaced_to_pystr(py, buf))
+}
+
+/// The usual case of `bytes_to_pystr`; `None` for bytes that CPython's decoder
+/// has to look at (invalid UTF-8, or see `utf8_plan`).
+#[inline]
+fn valid_to_pystr<'py>(py: Python<'py>, buf: &[u8]) -> Option<Bound<'py, PyString>> {
     if buf.is_empty() {
-        return PyString::new(py, "");
+        return Some(PyString::new(py, ""));
     }
     #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
     if let Some((chars, maxchar)) = utf8_plan(buf) {
@@ -254,11 +261,16 @@ fn bytes_to_pystr<'py>(py: Python<'py>, buf: &[u8]) -> Bound<'py, PyString> {
             let obj = pyo3::ffi::PyUnicode_New(chars as pyo3::ffi::Py_ssize_t, maxchar);
             if !obj.is_null() {
                 utf8_fill_raw(pyo3::ffi::PyUnicode_DATA(obj) as *mut u8, buf, maxchar);
-                return Bound::from_owned_ptr(py, obj).cast_into_unchecked();
+                return Some(Bound::from_owned_ptr(py, obj).cast_into_unchecked());
             }
             pyo3::ffi::PyErr_Clear();
         }
     }
+    None
+}
+
+/// The other case of `bytes_to_pystr`.
+fn replaced_to_pystr<'py>(py: Python<'py>, buf: &[u8]) -> Bound<'py, PyString> {
     unsafe {
         let obj = pyo3::ffi::PyUnicode_DecodeUTF8(
             buf.as_ptr() as *const std::os::raw::c_char,
@@ -5228,7 +5240,7 @@ impl Tokenizer {
             // SAFETY: as above
             return new(kind, chars, &|to| unsafe { utf8_fill_raw(to, buf, [127, 255, 0xFFFF, 0x10FFFF][kind as usize]) });
         }
-        RowText::Bytes(buf.clone())
+        RowText::Bytes(self.odd_row(ids, skip_special, buf))
     }
 
     /// `list[str]` of `n` rows, made by several threads. `read(r, buf)` gives
@@ -5400,7 +5412,7 @@ impl Tokenizer {
                 _ => {
                     let mut buf = Vec::new();
                     let _ = self.gather_utf8_stats(ids, skip_special, &mut buf);
-                    RowPlan::Bytes { buf, chars: 0, maxchar: 0 }
+                    RowPlan::Bytes { buf: self.odd_row(ids, skip_special, &buf), chars: 0, maxchar: 0 }
                 }
             };
         }
@@ -5411,7 +5423,7 @@ impl Tokenizer {
         }
         match utf8_plan(&buf) {
             Some((chars, maxchar)) => RowPlan::Bytes { buf, chars, maxchar },
-            None => RowPlan::Bytes { buf, chars: 0, maxchar: 0 },
+            None => RowPlan::Bytes { buf: self.odd_row(ids, skip_special, &buf), chars: 0, maxchar: 0 },
         }
     }
 
@@ -5862,7 +5874,7 @@ impl Tokenizer {
                     }
                 }
             }
-            return bytes_to_pystr(py, scratch_buf);
+            return self.row_to_pystr(py, ids, skip_special, scratch_buf);
         }
         let is_ascii = if decode_with_timestamps && self.whisper_ts_begin != u32::MAX {
             self.gather_bytes_into_opts(ids, skip_special, true, time_precision, segment_size, scratch_buf)
@@ -5873,8 +5885,64 @@ impl Tokenizer {
         if is_ascii {
             ascii_bytes_to_pystr(py, slice)
         } else {
-            bytes_to_pystr(py, slice)
+            self.row_to_pystr(py, ids, skip_special, slice)
         }
+    }
+
+    /// The `str` of a row; `text` are the bytes of its tokens `ids`.
+    #[inline]
+    fn row_to_pystr<'py>(&self, py: Python<'py>, ids: &[u32], skip_special: bool, text: &[u8]) -> Bound<'py, PyString> {
+        valid_to_pystr(py, text).unwrap_or_else(|| replaced_to_pystr(py, &self.odd_row(ids, skip_special, text)))
+    }
+
+    /// `text`, the bytes of the tokens `ids`, for a `str`. The one exception:
+    /// invalid UTF-8 from a vocabulary with byte tokens (see `byte_runs`).
+    #[cold]
+    fn odd_row(&self, ids: &[u32], skip_special: bool, text: &[u8]) -> Vec<u8> {
+        if !self.byte_fallback || std::str::from_utf8(text).is_ok() {
+            return text.to_vec();
+        }
+        let ids = ids.iter().copied().filter(|&t| !(skip_special && self.special_skip_mask.get(t as usize) == Some(&true)));
+        self.strip_decoded(&self.byte_runs(ids)).to_vec()
+    }
+
+    /// Whether `t` is one of the byte tokens `<0x00>` ... `<0xFF>` that a
+    /// SentencePiece vocabulary has for characters without a token.
+    fn is_byte_token(&self, t: u32) -> bool {
+        match self.byte_span.get(t as usize) {
+            Some(&(at, 1)) if self.byte_fallback => {
+                let b = self.byte_arena[at as usize];
+                b >= 0x80 || (self.char_ascii[b as usize] != t as i32 && self.sp_rep_id != t as i32)
+            }
+            _ => false,
+        }
+    }
+
+    /// The text of tokens of a SentencePiece vocabulary as Hugging Face's
+    /// `ByteFallback` decoder writes it: byte tokens in a row are one piece of
+    /// text or, if that is not valid UTF-8, one U+FFFD for each of them.
+    fn byte_runs(&self, ids: impl Iterator<Item = u32>) -> Vec<u8> {
+        fn close(run: &mut Vec<u8>, out: &mut Vec<u8>) {
+            if std::str::from_utf8(run).is_ok() {
+                out.append(run);
+            } else {
+                out.extend("\u{FFFD}".bytes().cycle().take(3 * run.len()));
+                run.clear();
+            }
+        }
+        let (mut out, mut run) = (Vec::new(), Vec::new());
+        for t in ids {
+            let Some(&(at, len)) = self.byte_span.get(t as usize) else { continue };
+            let bytes = &self.byte_arena[at as usize..(at + len) as usize];
+            if self.is_byte_token(t) {
+                run.extend_from_slice(bytes);
+            } else if len > 0 {
+                close(&mut run, &mut out);
+                out.extend_from_slice(bytes);
+            }
+        }
+        close(&mut run, &mut out);
+        out
     }
 
     /// Gather the raw bytes for `ids` into `out` (cleared first), supporting
@@ -13301,6 +13369,18 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// More tokens that `skip_special_tokens` leaves out, besides those that the
+    /// file marks as special. Before the first decode.
+    fn _mark_special(&mut self, ids: Vec<u32>) {
+        for id in ids {
+            if let Some(special) = self.special_skip_mask.get_mut(id as usize) {
+                *special = true;
+            }
+        }
+        self.decode_table = OnceLock::new();
+        self.wide_decode = OnceLock::new();
+    }
+
     /// Configure Whisper-specific decode handling in Rust (timestamp token range
     /// starting at `ts_begin`, plus `<|startofprev|>` / `<|startoftranscript|>` ids
     /// for prompt stripping when `skip_special_tokens=True`).
@@ -15113,11 +15193,16 @@ impl Tokenizer {
                         &mut s.utf8,
                     ) {
                         let slice = self.strip_decoded(&s.utf8);
-                        return Some(if is_ascii {
-                            ascii_bytes_to_pystr(py, slice)
-                        } else {
-                            bytes_to_pystr(py, slice)
-                        });
+                        if is_ascii {
+                            return Some(ascii_bytes_to_pystr(py, slice));
+                        }
+                        if let Some(t) = valid_to_pystr(py, slice) {
+                            return Some(t);
+                        }
+                        if !self.byte_fallback {
+                            return Some(replaced_to_pystr(py, slice));
+                        }
+                        // (`row_to_pystr` needs the ids: read below)
                     }
                     pyo3::ffi::PyErr_Clear();
                 }
@@ -15243,13 +15328,19 @@ impl Tokenizer {
     }
 
     /// A `DecodeStream`: decodes ids one by one while a model generates them.
-    #[pyo3(signature = (skip_special_tokens = false))]
-    fn decode_stream(slf: Bound<'_, Self>, skip_special_tokens: bool) -> DecodeStream {
+    ///
+    /// A token may end inside a character, like ` ` plus the first byte of `年`.
+    /// Its finished part is returned at once; with `whole_tokens=True` it waits
+    /// for the rest, as in the `DecodeStream` of Hugging Face tokenizers.
+    #[pyo3(signature = (skip_special_tokens = false, whole_tokens = false))]
+    fn decode_stream(slf: Bound<'_, Self>, skip_special_tokens: bool, whole_tokens: bool) -> DecodeStream {
         let _ = slf.borrow().decode_table();
         DecodeStream {
             tok: slf.unbind(),
             skip_special: skip_special_tokens,
+            whole: whole_tokens,
             pending: Vec::with_capacity(16),
+            held: Vec::new(),
             emitted_any: false,
         }
     }
@@ -15274,7 +15365,11 @@ impl Tokenizer {
 pub struct DecodeStream {
     tok: Py<Tokenizer>,
     skip_special: bool,
+    /// a token waits until all of it can be shown (see `decode_stream`)
+    whole: bool,
     pending: Vec<u8>,
+    /// the tokens of `pending`: only for `whole`, and a vocabulary with byte tokens
+    held: Vec<u32>,
     emitted_any: bool,
 }
 
@@ -15302,8 +15397,64 @@ impl DecodeStream {
         (e.flags & DEC_FLAG_NON_ASCII) == 0
     }
 
+    /// `step` for any token.
+    #[inline(never)]
+    fn step_any<'py>(&mut self, py: Python<'py>, token_id: u32) -> Bound<'py, PyString> {
+        let (strip_space, per_byte) = {
+            let tok = self.tok.borrow(py);
+            let before = self.pending.len();
+            Self::append_token_bytes(&tok, self.skip_special, &mut self.pending, token_id);
+            if self.pending.len() == before {
+                return PyString::new(py, "");
+            }
+            if self.whole && tok.byte_fallback {
+                self.held.push(token_id);
+            }
+            (tok.decode_strip_space, tok.byte_fallback)
+        };
+        if self.whole {
+            return self.drain_whole(py, false);
+        }
+        self.drain_ready(py, strip_space, per_byte)
+    }
+
+    /// Take the text of all that is pending if it ends with a finished
+    /// character, or in any case if `last`: what the `DecodeStream` of Hugging
+    /// Face tokenizers returns (it waits while the text ends with U+FFFD).
+    fn drain_whole<'py>(&mut self, py: Python<'py>, last: bool) -> Bound<'py, PyString> {
+        /// Whether the text of `b` ends with U+FFFD: its last character starts
+        /// at the last byte that does not continue one.
+        fn unfinished(b: &[u8]) -> bool {
+            let from = b.len().saturating_sub(4);
+            match b[from..].iter().rposition(|x| x & 0xC0 != 0x80) {
+                Some(k) => std::str::from_utf8(&b[from + k..]).map_or(true, |c| c == "\u{FFFD}"),
+                None => !b.is_empty(),
+            }
+        }
+        let tok = self.tok.borrow(py);
+        let runs = if tok.byte_fallback && std::str::from_utf8(&self.pending).is_err() {
+            Some(tok.byte_runs(self.held.iter().copied()))
+        } else {
+            None
+        };
+        let mut text = runs.as_deref().unwrap_or(&self.pending);
+        if !self.emitted_any {
+            text = tok.strip_decoded(text);
+        }
+        if text.is_empty() || (!last && unfinished(text)) {
+            return PyString::new(py, "");
+        }
+        let res = bytes_to_pystr(py, text);
+        self.emitted_any = true;
+        self.pending.clear();
+        self.held.clear();
+        res
+    }
+
+    /// `per_byte`: one U+FFFD for each invalid byte (see `Tokenizer::byte_runs`),
+    /// not one for each unfinished character
     #[inline]
-    fn drain_ready<'py>(&mut self, py: Python<'py>, strip_space: bool) -> Bound<'py, PyString> {
+    fn drain_ready<'py>(&mut self, py: Python<'py>, strip_space: bool, per_byte: bool) -> Bound<'py, PyString> {
         if !self.emitted_any && !self.pending.is_empty() {
             self.emitted_any = true;
             if strip_space && self.pending[0] == b' ' {
@@ -15357,7 +15508,7 @@ impl DecodeStream {
                             }
                             match e.error_len() {
                                 Some(bad_len) => {
-                                    out.push('\u{FFFD}');
+                                    out.extend(std::iter::repeat_n('\u{FFFD}', if per_byte { bad_len } else { 1 }));
                                     pos += bad_len;
                                 }
                                 None => break,
@@ -15381,51 +15532,54 @@ impl DecodeStream {
     /// Feed one token id and return any newly completed UTF-8 text (`""` if the
     /// token only contributes to an incomplete multi-byte character or is skipped).
     fn step<'py>(&mut self, py: Python<'py>, token_id: u32) -> Bound<'py, PyString> {
-        let strip_space = {
+        // the usual token: short ASCII text, with nothing held back
+        if self.pending.is_empty() {
             let tok = self.tok.borrow(py);
-            if token_id >= tok.whisper_ts_begin {
-                return PyString::new(py, "");
-            }
-            let dt = tok.decode_table();
-            let ti = token_id as usize;
-            if ti >= dt.len() {
-                return PyString::new(py, "");
-            }
-            let e = unsafe { *dt.get_unchecked(ti) };
-            if self.skip_special && (e.flags & DEC_FLAG_SPECIAL) != 0 {
-                return PyString::new(py, "");
-            }
-            // Zero-alloc pure-ASCII fast path: direct `PyUnicode_New(len, 127)`.
-            if self.pending.is_empty() && (e.flags & DEC_FLAG_NON_ASCII) == 0 && e.len != DEC_OUTLINE_LEN {
-                let mut slice = &e.data[..e.len as usize];
-                if !self.emitted_any && !slice.is_empty() {
-                    self.emitted_any = true;
-                    if tok.decode_strip_space && slice[0] == b' ' {
-                        slice = &slice[1..];
+            if let Some(e) = tok.decode_table().get(token_id as usize) {
+                let special = self.skip_special && (e.flags & DEC_FLAG_SPECIAL) != 0;
+                if (e.flags & DEC_FLAG_NON_ASCII) == 0 && e.len != DEC_OUTLINE_LEN && !special && token_id < tok.whisper_ts_begin {
+                    let mut slice = &e.data[..e.len as usize];
+                    if !self.emitted_any && !slice.is_empty() {
+                        self.emitted_any = true;
+                        slice = tok.strip_decoded(slice);
                     }
+                    return ascii_bytes_to_pystr(py, slice);
                 }
-                return ascii_bytes_to_pystr(py, slice);
             }
-            if e.len != DEC_OUTLINE_LEN {
-                self.pending.extend_from_slice(&e.data[..e.len as usize]);
-            } else {
-                let (off, len) = e.outline_span();
-                self.pending.extend_from_slice(&tok.byte_arena[off..off + len]);
-            }
-            tok.decode_strip_space
-        };
-        self.drain_ready(py, strip_space)
+        }
+        self.step_any(py, token_id)
     }
 
     /// Feed a sequence of token ids (`list[int]`, 1D NumPy/torch/array buffer,
     /// or any iterable of ints) in one Rust call and return newly completed text.
     fn step_many<'py>(&mut self, py: Python<'py>, tokens: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyString>> {
+        if self.whole {
+            let ids: Vec<u32> = match tokens.extract() {
+                Ok(ids) => ids,
+                // an array: not a sequence for PyO3
+                Err(e) => match tokens.call_method0("tolist") {
+                    Ok(list) => list.extract()?,
+                    Err(_) => return Err(e),
+                },
+            };
+            {
+                let tok = self.tok.borrow(py);
+                for t in ids {
+                    let before = self.pending.len();
+                    Self::append_token_bytes(&tok, self.skip_special, &mut self.pending, t);
+                    if tok.byte_fallback && self.pending.len() > before {
+                        self.held.push(t);
+                    }
+                }
+            }
+            return Ok(self.drain_whole(py, false));
+        }
         let ptr = tokens.as_ptr();
         let inline_long = pylong_inline_ok(py);
         let was_empty = self.pending.is_empty();
         let skip_special = self.skip_special;
 
-        let (strip_space, all_ascii) = {
+        let (strip_space, per_byte, all_ascii) = {
             let tok = self.tok.borrow(py);
             let strip_space = tok.decode_strip_space;
             let mut all_ascii = was_empty;
@@ -15527,7 +15681,7 @@ impl DecodeStream {
                     }
                 }
             }
-            (strip_space, all_ascii)
+            (strip_space, tok.byte_fallback, all_ascii)
         };
 
         if all_ascii && !self.pending.is_empty() {
@@ -15541,7 +15695,7 @@ impl DecodeStream {
             self.pending.clear();
             return Ok(res);
         }
-        Ok(self.drain_ready(py, strip_space))
+        Ok(self.drain_ready(py, strip_space, per_byte))
     }
 
     /// Flush any remaining incomplete trailing bytes at end-of-stream (replacing
@@ -15550,7 +15704,16 @@ impl DecodeStream {
         if self.pending.is_empty() {
             return PyString::new(py, "");
         }
+        if self.whole {
+            return self.drain_whole(py, true);
+        }
         let tok = self.tok.borrow(py);
+        if tok.byte_fallback {
+            // the first bytes of a character, each of them a token
+            let n = std::mem::take(&mut self.pending).len();
+            self.emitted_any = true;
+            return PyString::new(py, &"\u{FFFD}".repeat(n));
+        }
         let start = if !self.emitted_any {
             self.emitted_any = true;
             usize::from(tok.decode_strip_space && self.pending[0] == b' ')
@@ -15565,6 +15728,7 @@ impl DecodeStream {
     /// Reset internal byte buffer and SentencePiece leading-space state for reuse.
     fn reset(&mut self) {
         self.pending.clear();
+        self.held.clear();
         self.emitted_any = false;
     }
 
@@ -15574,10 +15738,26 @@ impl DecodeStream {
         self.pending.len()
     }
 
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        DecodeStream {
+            tok: self.tok.clone_ref(py),
+            skip_special: self.skip_special,
+            whole: self.whole,
+            pending: self.pending.clone(),
+            held: self.held.clone(),
+            emitted_any: self.emitted_any,
+        }
+    }
+
+    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
+        self.__copy__(py)
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "DecodeStream(skip_special_tokens={}, pending_bytes={})",
+            "DecodeStream(skip_special_tokens={}, {}pending_bytes={})",
             if self.skip_special { "True" } else { "False" },
+            if self.whole { "whole_tokens=True, " } else { "" },
             self.pending.len()
         )
     }

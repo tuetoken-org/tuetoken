@@ -38,6 +38,20 @@ class _ChatDict(dict):
 
 _NO_SPECIALS = ([], [])
 
+# Names of special tokens that the files of a model may leave out, because the tokenizer
+# class in transformers has them as defaults: (start of the class name, its defaults)
+_GPT2_TOKENS = dict.fromkeys(("bos_token", "eos_token", "unk_token"), "<|endoftext|>")
+_ROBERTA_TOKENS = {"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>", "sep_token": "</s>",
+                   "cls_token": "<s>", "pad_token": "<pad>", "mask_token": "<mask>"}
+_CLASS_TOKENS = (
+    ("GPT2Tokenizer", _GPT2_TOKENS),
+    ("CodeGenTokenizer", _GPT2_TOKENS),
+    ("GPTNeoXTokenizer", {**_GPT2_TOKENS, "pad_token": "<|padding|>"}),
+    ("RobertaTokenizer", _ROBERTA_TOKENS),
+    ("BartTokenizer", _ROBERTA_TOKENS),
+    ("GemmaTokenizer", {"mask_token": "<mask>"}),
+)
+
 # `padding` and `truncation` in the spellings of transformers
 _PADDING = {None: False, False: False, "do_not_pad": False, True: True, "longest": True,
             "max_length": "max_length"}
@@ -80,6 +94,7 @@ class AutoTokenizer:
     _ps_exact = False
     _pair_cache = None
     _token_table_cache = None
+    _named_special = ()
 
     # ---- construction -------------------------------------------------------
     def __init__(self, tokenizer_json, config=None, warmup=None,
@@ -117,13 +132,21 @@ class AutoTokenizer:
 
         # special tokens / chat template / limits from tokenizer_config.json
         c = self._cfg
-        self.bos_token = _tok_str(c.get("bos_token"))
-        self.eos_token = _tok_str(c.get("eos_token"))
-        self.unk_token = _tok_str(c.get("unk_token"))
-        self.pad_token = _tok_str(c.get("pad_token")) or self.eos_token
-        self.sep_token = _tok_str(c.get("sep_token"))
-        self.cls_token = _tok_str(c.get("cls_token"))
-        self.mask_token = _tok_str(c.get("mask_token"))
+        defaults = self._class_tokens()
+
+        def named(name):
+            if name in c:
+                return _tok_str(c[name])
+            token = defaults.get(name)
+            return token if token in self._fast_token_to_id else None
+
+        self.bos_token = named("bos_token")
+        self.eos_token = named("eos_token")
+        self.unk_token = named("unk_token")
+        self.pad_token = named("pad_token") or self.eos_token
+        self.sep_token = named("sep_token")
+        self.cls_token = named("cls_token")
+        self.mask_token = named("mask_token")
         self.chat_template = c.get("chat_template")
         self.add_bos_token = c.get("add_bos_token")
         self.add_eos_token = c.get("add_eos_token")
@@ -157,6 +180,14 @@ class AutoTokenizer:
             [bool(a.get("rstrip", False)) for a in self._added],
             scheme,
         )
+        # A token with a name is special even if the file does not mark it.
+        names = (self.bos_token, self.eos_token, self.unk_token, self.pad_token,
+                 self.sep_token, self.cls_token, self.mask_token)
+        self._named_special = tuple(sorted(
+            {self._added_content_to_id[t] for t in names if t in self._added_content_to_id} - self._special_ids))
+        if self._named_special:
+            self._special_ids.update(self._named_special)
+            self._core._mark_special(self._named_special)
 
         # Config-driven Whisper support (timestamps, prefix tokens, prompt strip).
         from . import _whisper as _wh
@@ -185,6 +216,16 @@ class AutoTokenizer:
             self.warmup()
         elif warmup:
             self.warmup(warmup)
+
+    def _class_tokens(self):
+        """The special tokens that this kind of tokenizer has if its files name none."""
+        cls = self._cfg.get("tokenizer_class")
+        if cls:
+            return next((tokens for start, tokens in _CLASS_TOKENS if cls.startswith(start)), {})
+        # repos of older models do not even name the class
+        if (self._post or {}).get("type") == "RobertaProcessing":
+            return _ROBERTA_TOKENS
+        return _GPT2_TOKENS if list(self._added_content_to_id) == ["<|endoftext|>"] else {}
 
     def _ensure_vocab_maps(self):
         if self._id_to_token_cache is not None:
@@ -475,7 +516,8 @@ class AutoTokenizer:
 
     @property
     def all_special_ids(self):
-        """Ids of all special tokens, in ascending order."""
+        """Ids of all tokens marked as special, in ascending order (transformers lists
+        only those with a name, such as the EOS token)."""
         return sorted(self._special_ids)
 
     @property
@@ -810,9 +852,14 @@ class AutoTokenizer:
             ]
         return texts
 
-    def decode_stream(self, skip_special_tokens=False):
-        """A `DecodeStream`: decodes ids one by one while a model generates them."""
-        return self._core.decode_stream(bool(skip_special_tokens))
+    def decode_stream(self, skip_special_tokens=False, whole_tokens=False):
+        """A `DecodeStream`: decodes ids one by one while a model generates them.
+
+        A token may end inside a character, like ` ` plus the first byte of `年`.
+        Its finished part is returned at once; with `whole_tokens=True` it waits
+        for the rest, as in the `DecodeStream` of Hugging Face tokenizers.
+        """
+        return self._core.decode_stream(bool(skip_special_tokens), bool(whole_tokens))
 
     def count_tokens(self, text, add_special_tokens=True):
         """`len(encode(text))`, without building the list."""
@@ -1497,6 +1544,8 @@ class AutoTokenizer:
             [bool(a.get("rstrip", False)) for a in self._added],
             scheme,
         )
+        if self._named_special:
+            self._core._mark_special(self._named_special)
         if getattr(self, "_is_whisper", False) and self._whisper_ts_begin is not None:
             sop = getattr(self, "_whisper_sop", None)
             sot = getattr(self, "_whisper_sot", None)
