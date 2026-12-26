@@ -904,8 +904,10 @@ def test_whisper():
     ]
     ok = tot = 0
     for repo in repos:
+        local = repo != repos[0]  # one is downloaded, the others count if they are there
         try:
-            hf = WhisperTokenizerFast.from_pretrained(repo, local_files_only=True)
+            hf_hub_download(repo, "tokenizer.json", local_files_only=local)
+            hf = WhisperTokenizerFast.from_pretrained(repo, local_files_only=local)
         except Exception:
             continue
         at = tuetoken.AutoTokenizer.from_pretrained(repo)
