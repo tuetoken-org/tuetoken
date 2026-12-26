@@ -23,6 +23,7 @@ Calling :func:`patch_transformers` patches ``transformers`` fast tokenizers
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 import tempfile
@@ -283,7 +284,9 @@ class _TuetokenDecodeStream:
 
     Routes streaming token-by-token decoding through ``tuetoken``'s Rust
     ``DecodeStream`` whenever ``tokenizer`` is backed by ``tuetoken``, and falls
-    back transparently to the original HF ``DecodeStream`` otherwise.
+    back transparently to the original HF ``DecodeStream`` otherwise. Every step
+    returns what the original returns; only where that raises "Invalid prefix"
+    (byte tokens that turn out to be no character), the text goes on with U+FFFD.
     """
 
     __slots__ = ("_init_ids", "_skip_special_tokens", "_tue_stream", "_hf_stream", "_backend_ref")
@@ -315,7 +318,7 @@ class _TuetokenDecodeStream:
         if self._tue_stream is None and self._hf_stream is None:
             core = self._resolve_tue_core(tokenizer)
             if core is not None:
-                stream = core.decode_stream(self._skip_special_tokens)
+                stream = core.decode_stream(self._skip_special_tokens, True)
                 if self._init_ids:
                     stream.step_many(self._init_ids)
                 self._tue_stream = stream
@@ -329,13 +332,23 @@ class _TuetokenDecodeStream:
                 )
 
         if self._tue_stream is not None:
-            if isinstance(id, int):
+            if isinstance(id, int) or not hasattr(id, "__len__"):
                 out = self._tue_stream.step(id)
             else:
                 out = self._tue_stream.step_many(id)
             return out if out else None
 
         return self._hf_stream.step(tokenizer, id)
+
+    def __copy__(self) -> _TuetokenDecodeStream:
+        new = type(self)(self._init_ids, self._skip_special_tokens)
+        new._tue_stream = copy.copy(self._tue_stream)
+        new._hf_stream = copy.copy(self._hf_stream)
+        new._backend_ref = self._backend_ref
+        return new
+
+    def __deepcopy__(self, memo: Any) -> _TuetokenDecodeStream:
+        return self.__copy__()
 
 
 def _save_and_set(cls: type, name: str, value: Any) -> None:
