@@ -401,6 +401,14 @@ impl ChunkTable {
     #[cfg(test)]
     pub fn entry_bytes(&self) -> usize { std::mem::size_of_val(&self.entries[0]) }
 
+    /// Bring in what [`Self::get_h`] reads first.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn prefetch_h(&self, h: u64) {
+        prefetch(self.bloom.as_ptr().wrapping_add((h >> self.bloom_shift) as usize) as *const u8);
+        prefetch(self.entries.as_ptr().wrapping_add((h >> self.shift) as usize) as *const u8);
+    }
+
     #[inline(always)]
     pub fn get_h(&self, lo: u64, hi: u64, h: u64) -> Option<u32> {
         // SAFETY: bloom_shift in 1..=63, so (h >> bloom_shift) < bloom.len().
@@ -473,6 +481,70 @@ unsafe fn alloc_zeroed_huge(layout: std::alloc::Layout) -> *mut u8 {
     }
     advise_hugepage(ptr, layout.size());
     ptr
+}
+
+/// Zeroed memory for a table; release with [`table_free`]. Large ones come
+/// straight from the kernel on 64-bit Linux: those pages are zero already, so
+/// nothing is written here, and a thread that fills a part of the table is the
+/// one to fault it in.
+unsafe fn table_alloc(layout: std::alloc::Layout) -> *mut u8 {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64"))]
+    if layout.size() >= pages::HUGE {
+        let p = pages::alloc(layout.size());
+        if p.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        advise_hugepage(p, layout.size());
+        return p;
+    }
+    alloc_zeroed_huge(layout)
+}
+
+/// # Safety
+/// `ptr` comes from [`table_alloc`] with the same layout.
+unsafe fn table_free(ptr: *mut u8, layout: std::alloc::Layout) {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64"))]
+    if layout.size() >= pages::HUGE {
+        return pages::free(ptr, layout.size());
+    }
+    std::alloc::dealloc(ptr, layout)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64"))]
+mod pages {
+    use std::ffi::c_void;
+    pub const HUGE: usize = 2 << 20;
+    /// a multiple of every page size in use
+    const PAGE: usize = 64 << 10;
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    /// `size` zero bytes aligned to [`HUGE`], or null.
+    pub unsafe fn alloc(size: usize) -> *mut u8 {
+        const PROT_READ_WRITE: i32 = 3;
+        const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
+        let len = size.next_multiple_of(PAGE);
+        let p = mmap(std::ptr::null_mut(), len + HUGE, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
+        if p as isize == -1 {
+            return std::ptr::null_mut();
+        }
+        // give back what is in front of the aligned part and behind it
+        let head = (p as usize).next_multiple_of(HUGE) - p as usize;
+        if head != 0 {
+            munmap(p, head);
+        }
+        let at = (p as *mut u8).add(head);
+        if head != HUGE {
+            munmap(at.add(len) as *mut c_void, HUGE - head);
+        }
+        at
+    }
+
+    pub unsafe fn free(p: *mut u8, size: usize) {
+        munmap(p as *mut c_void, size.next_multiple_of(PAGE));
+    }
 }
 
 /// Owned contiguous buffer for `Copy` elements that aligns `>= 2 MiB`
@@ -970,6 +1042,73 @@ impl LongCache {
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+// ---------------------------------------------------------------------------
+// Second-sight admission for long chunks the CJK cut path encodes
+// ---------------------------------------------------------------------------
+
+/// Bits per generation (2^22 bits = 512 KiB; two generations).
+const DOOR_BITS: u32 = 22;
+const DOOR_WORDS: usize = 1 << (DOOR_BITS - 6);
+/// Marks per generation: at ~1/4 occupancy (~22% false hits) the older
+/// generation is emptied and becomes the current one.
+const DOOR_GEN: usize = (1 << DOOR_BITS) / 4;
+
+/// Which long chunks get stored in the long-chunk caches. A run of Chinese or
+/// Japanese that the cut path encodes is a sentence fragment: ~96% of them
+/// occur once in 4 MB of text, and storing each one (arena copies, slot
+/// inserts, table growth) costs more than encoding again the few that recur,
+/// since the cut path's pieces are memoized. Such a chunk is stored on its
+/// second sighting, so repeated text still ends up fully cached (the first
+/// pass marks, the second stores, later ones hit).
+///
+/// One bit per hash slot in two generations (allocated on first use); a hash
+/// counts as seen when its bit is set in either. Relaxed atomics: a lost or a
+/// false bit only moves a chunk's store by one sighting.
+pub struct Doorkeeper {
+    words: std::sync::OnceLock<Box<[AtomicU64]>>,
+    gen: AtomicUsize,
+    // ~1/64 of this generation's marks (sampled by hash bits)
+    marks: AtomicUsize,
+}
+
+impl Doorkeeper {
+    pub const fn new() -> Self {
+        Doorkeeper { words: std::sync::OnceLock::new(), gen: AtomicUsize::new(0), marks: AtomicUsize::new(0) }
+    }
+
+    /// Mark `h` as seen; true if it already was (or collides with a hash that was).
+    #[inline]
+    pub fn seen(&self, h: u64) -> bool {
+        let words = self.words.get_or_init(|| (0..2 * DOOR_WORDS).map(|_| AtomicU64::new(0)).collect());
+        let x = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let i = (x >> (64 - (DOOR_BITS - 6))) as usize;
+        let bit = 1u64 << ((x >> 32) & 63);
+        let g = self.gen.load(Ordering::Relaxed) & 1;
+        // SAFETY: i < DOOR_WORDS and g <= 1, so both indices are < 2 * DOOR_WORDS.
+        let cur = unsafe { words.get_unchecked(g * DOOR_WORDS + i) };
+        let v = cur.load(Ordering::Relaxed);
+        if v & bit != 0 || unsafe { words.get_unchecked((g ^ 1) * DOOR_WORDS + i) }.load(Ordering::Relaxed) & bit != 0 {
+            return true;
+        }
+        cur.store(v | bit, Ordering::Relaxed);
+        if (x >> 26) & 63 == 0 && self.marks.fetch_add(1, Ordering::Relaxed) + 1 >= DOOR_GEN / 64 {
+            self.marks.store(0, Ordering::Relaxed);
+            let ng = g ^ 1;
+            for w in &words[ng * DOOR_WORDS..(ng + 1) * DOOR_WORDS] {
+                w.store(0, Ordering::Relaxed);
+            }
+            self.gen.store(ng, Ordering::Relaxed);
+        }
+        false
+    }
+}
+
+impl Default for Doorkeeper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One slot: 16-byte key, `meta` (0 = empty, 1 = being written, else
 /// `2 | n << 2` = published with `n` tokens) and up to `W` inline tokens.
 /// W = 3 -> 32 bytes, W = 11 -> 64 bytes. A slot is written exactly once
@@ -989,6 +1128,56 @@ struct SSlot<const W: usize> {
 #[repr(align(128))]
 struct PaddedCount(AtomicUsize);
 
+const COUNT_SHARDS: usize = 16;
+/// A thread's inserts between two updates of [`Count::sum`].
+const COUNT_STEP: usize = 16;
+
+/// Entries of a table. Every thread adds to one of a few shards, so threads
+/// that learn words at the same time do not fight over a cache line. Nothing is
+/// kept per thread: a thread that goes back and forth between the tables of
+/// several tokenizers must not lose count, or none of them would ever grow.
+struct Count {
+    shards: [PaddedCount; COUNT_SHARDS],
+    /// Total of the shards, at most `COUNT_SHARDS * COUNT_STEP` behind.
+    sum: PaddedCount,
+}
+
+impl Count {
+    fn new() -> Count {
+        Count { shards: [const { PaddedCount(AtomicUsize::new(0)) }; COUNT_SHARDS], sum: PaddedCount(AtomicUsize::new(0)) }
+    }
+
+    /// Up to date enough to decide about growing.
+    #[inline(always)]
+    fn get(&self) -> usize {
+        self.sum.0.load(Ordering::Relaxed)
+    }
+
+    fn exact(&self) -> usize {
+        self.shards.iter().map(|c| c.0.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Start with `n` entries; the table is not shared yet.
+    fn set(&self, n: usize) {
+        self.shards[0].0.store(n, Ordering::Relaxed);
+        self.sum.0.store(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn add_one(&self) {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static SHARD: usize = THREADS.fetch_add(1, Ordering::Relaxed) % COUNT_SHARDS;
+        }
+        // No thread-local left (a thread that is ending): any shard will do.
+        let i = SHARD.try_with(|&i| i).unwrap_or(0);
+        let n = self.shards[i].0.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % COUNT_STEP == 0 {
+            self.sum.0.store(self.exact(), Ordering::Relaxed);
+        }
+    }
+}
+
 /// Read-only after construction except `count`, which is padded away from
 /// `ptr`/`mask`/`shift` — otherwise every insert (any thread) would invalidate
 /// the line every lookup (every thread) reads: classic false sharing.
@@ -997,7 +1186,7 @@ struct STable<const W: usize> {
     ptr: *mut SSlot<W>,
     len: usize,
     shift: u32,
-    count: PaddedCount,
+    count: Count,
 }
 
 impl<const W: usize> STable<W> {
@@ -1020,8 +1209,8 @@ impl<const W: usize> STable<W> {
         // SAFETY: non-zero size; all-zero bytes are a valid SSlot (atomics of
         // 0 = empty). Extra PROBE_MAX tail slots eliminate wrap-around checks
         // in every probe loop. Freed in Drop with the same layout.
-        let ptr = unsafe { alloc_zeroed_huge(layout) } as *mut SSlot<W>;
-        Box::new(STable { ptr, len: n, shift: 64 - bits, count: PaddedCount(AtomicUsize::new(0)) })
+        let ptr = unsafe { table_alloc(layout) } as *mut SSlot<W>;
+        Box::new(STable { ptr, len: n, shift: 64 - bits, count: Count::new() })
     }
 
     #[inline(always)]
@@ -1038,11 +1227,11 @@ impl<const W: usize> STable<W> {
 impl<const W: usize> Drop for STable<W> {
     fn drop(&mut self) {
         // SAFETY: allocated in `new` with exactly this layout.
-        unsafe { std::alloc::dealloc(self.ptr as *mut u8, Self::layout(self.len)) };
+        unsafe { table_free(self.ptr as *mut u8, Self::layout(self.len)) };
     }
 }
 
-const PROBE_MAX: usize = 32;
+pub(crate) const PROBE_MAX: usize = 32;
 /// Token count `SharedTable::get` reports for an entry stored in the SpillMap.
 pub const SPILLED: usize = 63;
 /// Outcome of `View::emit_inline_at` so `flush_recs` branches directly from
@@ -1054,14 +1243,6 @@ pub enum InlineHit {
     Spilled,
 }
 const SHARED_MIN_BITS: u32 = 14;
-
-/// Inserts a thread batches before publishing them to a table's count.
-/// Keyed by `(table_ptr, pending_count)` so switching between tokenizers on the
-/// same thread never credits one tokenizer's inserts to another.
-const COUNT_BATCH: usize = 64;
-thread_local! {
-    static PENDING: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
 
 /// See [`SharedTable::view`]. Zero-wrap: `STable` allocates `+ PROBE_MAX` tail
 /// slots so `View` fits in 2 words (`base`, `shift`) with no `end` pointer.
@@ -1225,6 +1406,36 @@ impl View<'_, 3> {
         InlineHit::Spilled
     }
 
+    /// The entry for a key, from its home slot on: (slot address, state).
+    /// State 0: not in the table; `SPILLED_META` or any other state that is
+    /// neither 1-3 plain nor 4-6 packed tokens: stored elsewhere.
+    ///
+    /// SAFETY: `addr` from [`Self::slot_addr`] of this view.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub unsafe fn find_at(&self, lo: u64, hi: u64, addr: u64) -> (u64, u32) {
+        let mut p = addr as *const SSlot<3>;
+        for _ in 0..PROBE_MAX {
+            let s = &*p;
+            let m = Self::load_meta(s);
+            if m == 0 {
+                return (p as u64, 0);
+            }
+            if (s.lo.load(Ordering::Relaxed) ^ lo) | (s.hi.load(Ordering::Relaxed) ^ hi) == 0 {
+                return (p as u64, m);
+            }
+            p = p.add(1);
+        }
+        (addr, 1)
+    }
+
+    /// Tokens of a 4-6 token entry found by [`Self::find_at`]; writes 6.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub unsafe fn unpack_at(&self, addr: u64, m: u32, dst: *mut u32) -> usize {
+        unpack_packed6(addr as *const SSlot<3>, m, dst)
+    }
+
     /// Zero-write, zero-payload-load token-count probe for `count_tokens*` APIs.
     /// Reads only `(meta, lo, hi)` and returns the exact token count `1..=6` on
     /// inline or bit-packed hits without loading `s.toks` or writing to `s.out`.
@@ -1319,63 +1530,49 @@ impl<const W: usize> GrowJob<W> {
             let s_hi = (s_lo + self.stripe).min(old_t.len + PROBE_MAX);
             let d_lo = s_lo.min(old_t.len) << self.diff;
             let d_hi = s_hi.min(old_t.len) << self.diff;
-            // 8-slot prefetch ring hides L2/L3 latency when scattering into `new_t`.
-            const RING: usize = 8;
-            let mut ring: [(u64, u64, [u32; W], u32, u64, usize); RING] =
-                [(0, 0, [0u32; W], 0, 0, 0); RING];
-            let mut rlen = 0usize;
-            let flush_one = |item: (u64, u64, [u32; W], u32, u64, usize),
-                             local_copied: &mut usize,
-                             local_ov: &mut Vec<ShortOverflow<W>>| {
-                let (lo, hi, tv, m, h, mut j) = item;
-                if j >= d_lo && j < d_hi {
-                    while j < d_hi {
-                        let d = new_t.slot(j);
-                        if d.meta.load(Ordering::Relaxed) == 0 {
-                            d.lo.store(lo, Ordering::Relaxed);
-                            d.hi.store(hi, Ordering::Relaxed);
-                            for (x, &y) in d.toks.iter().zip(tv.iter()) {
-                                x.store(y, Ordering::Relaxed);
-                            }
-                            d.meta.store(m, Ordering::Relaxed);
-                            *local_copied += 1;
-                            return;
+            // Touch the new memory with a write first: a read would map the
+            // kernel's shared zero page, which later breaks up into 4 KiB
+            // pages instead of being replaced by a huge one.
+            if d_lo < d_hi {
+                new_t.slot(d_lo).meta.store(0, Ordering::Relaxed);
+            }
+            // The homes of the entries ascend, in the new table as in the old
+            // one (but for a few that sit behind their home), so both are
+            // passed through front to back. A bitmap of the slots in use
+            // spares a hard to predict branch on every slot.
+            let mut at = s_lo;
+            while at < s_hi {
+                let n = (s_hi - at).min(64);
+                let mut used = 0u64;
+                for k in 0..n {
+                    used |= ((old_t.slot(at + k).meta.load(Ordering::Acquire) != 0) as u64) << k;
+                }
+                while used != 0 {
+                    let s = old_t.slot(at + used.trailing_zeros() as usize);
+                    used &= used - 1;
+                    let mut sp = 0u32;
+                    while s.meta.load(Ordering::Acquire) == 1 {
+                        spin_or_yield(&mut sp);
+                    }
+                    let h = hash(s.lo.load(Ordering::Relaxed), s.hi.load(Ordering::Relaxed));
+                    let mut j = (h >> new_t.shift) as usize;
+                    if j >= d_lo {
+                        while j < d_hi && new_t.slot(j).meta.load(Ordering::Relaxed) != 0 {
+                            j += 1;
                         }
-                        j += 1;
+                    }
+                    if j >= d_lo && j < d_hi {
+                        // SAFETY: a published slot never changes, and slots
+                        // `d_lo..d_hi` of the new table are this thread's.
+                        unsafe { std::ptr::copy_nonoverlapping(s as *const SSlot<W>, new_t.ptr.add(j), 1) };
+                        local_copied += 1;
+                    } else {
+                        let (lo, hi) = (s.lo.load(Ordering::Relaxed), s.hi.load(Ordering::Relaxed));
+                        let toks = std::array::from_fn(|k| s.toks[k].load(Ordering::Relaxed));
+                        local_ov.push((lo, hi, toks, s.meta.load(Ordering::Relaxed), h));
                     }
                 }
-                local_ov.push((lo, hi, tv, m, h));
-            };
-            for i in s_lo..s_hi {
-                let s = old_t.slot(i);
-                let mut m = s.meta.load(Ordering::Acquire);
-                let mut sp = 0u32;
-                while m == 1 {
-                    spin_or_yield(&mut sp);
-                    m = s.meta.load(Ordering::Acquire);
-                }
-                if m < 2 {
-                    continue;
-                }
-                let (lo, hi) = (s.lo.load(Ordering::Relaxed), s.hi.load(Ordering::Relaxed));
-                let mut tv = [0u32; W];
-                for (dst, src) in tv.iter_mut().zip(s.toks.iter()) {
-                    *dst = src.load(Ordering::Relaxed);
-                }
-                let h = hash(lo, hi);
-                let j = (h >> new_t.shift) as usize;
-                if j >= d_lo && j < d_hi {
-                    prefetch_write(new_t.slot(j) as *const SSlot<W> as *const u8);
-                }
-                let slot = rlen & (RING - 1);
-                if rlen >= RING {
-                    flush_one(ring[slot], &mut local_copied, &mut local_ov);
-                }
-                ring[slot] = (lo, hi, tv, m, h, j);
-                rlen += 1;
-            }
-            for k in rlen.saturating_sub(RING)..rlen {
-                flush_one(ring[k & (RING - 1)], &mut local_copied, &mut local_ov);
+                at += n;
             }
             if !local_ov.is_empty() {
                 let mut g = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
@@ -1438,16 +1635,7 @@ impl<const W: usize> SharedTable<W> {
     }
 
     pub fn len(&self) -> usize {
-        let t = self.table();
-        let t_ptr = t as *const STable<W> as usize;
-        PENDING.with(|c| {
-            let (lp, cnt) = c.get();
-            if lp == t_ptr && cnt > 0 {
-                t.count.0.fetch_add(cnt, Ordering::Relaxed);
-                c.set((t_ptr, 0));
-            }
-        });
-        t.count.0.load(Ordering::Relaxed)
+        self.table().count.exact()
     }
 
     #[inline(always)]
@@ -1520,12 +1708,10 @@ impl<const W: usize> SharedTable<W> {
             return;
         }
         let mut t = self.table();
-        let mut count = t.count.0.load(Ordering::Relaxed);
-        if count * 8 >= t.len * 5 {
+        if t.count.get() * 8 >= t.len * 5 {
             if t.bits() < max_b {
                 self.grow(t);
                 t = self.table();
-                count = t.count.0.load(Ordering::Relaxed);
             } else {
                 return;
             }
@@ -1533,7 +1719,6 @@ impl<const W: usize> SharedTable<W> {
         if self.growing.load(Ordering::Relaxed) {
             self.wait_or_help_grow();
             t = self.table();
-            count = t.count.0.load(Ordering::Relaxed);
         }
         let home = (h >> t.shift) as usize;
         for step in 0..PROBE_MAX {
@@ -1548,21 +1733,7 @@ impl<const W: usize> SharedTable<W> {
                             d.store(toks.get(k).copied().unwrap_or(0), Ordering::Relaxed);
                         }
                         s.meta.store(pub_meta, Ordering::Release);
-                        let t_ptr = t as *const STable<W> as usize;
-                        if count < 256 {
-                            t.count.0.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            PENDING.with(|c| {
-                                let (lp, cnt) = c.get();
-                                let v = if lp == t_ptr { cnt + 1 } else { 1 };
-                                if v >= COUNT_BATCH {
-                                    t.count.0.fetch_add(v, Ordering::Relaxed);
-                                    c.set((t_ptr, 0));
-                                } else {
-                                    c.set((t_ptr, v));
-                                }
-                            });
-                        }
+                        t.count.add_one();
                         return;
                     }
                     Err(cur) => m = cur,
@@ -1649,7 +1820,7 @@ impl<const W: usize> SharedTable<W> {
                 }
             }
         }
-        new.count.0.store(total, Ordering::Relaxed);
+        new.count.set(total);
         #[cfg(test)]
         if std::env::var("TT_DIAG").is_ok() {
             eprintln!("grow -> 2^{} ({total} entries) {:?}", new.bits(), t0.elapsed());
@@ -1939,9 +2110,6 @@ impl SpillMap {
 
 pub const MAX_LONG_KEY: usize = 31;
 const LONG_MIN_BITS: u32 = 11; // 2048 slots * 64B = 128 KiB initial (lazy)
-thread_local! {
-    static PENDING_LONG: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
 
 /// Pack a 16..=31 byte slice into a lossless 32-byte key (`buf[31] = len`).
 #[inline(always)]
@@ -2004,7 +2172,7 @@ struct LTable {
     ptr: *mut LSlot,
     len: usize,
     shift: u32,
-    count: PaddedCount,
+    count: Count,
 }
 
 impl LTable {
@@ -2022,8 +2190,8 @@ impl LTable {
     fn new(bits: u32) -> Box<LTable> {
         let n = 1usize << bits;
         let layout = Self::layout(n);
-        let ptr = unsafe { alloc_zeroed_huge(layout) } as *mut LSlot;
-        Box::new(LTable { ptr, len: n, shift: 64 - bits, count: PaddedCount(AtomicUsize::new(0)) })
+        let ptr = unsafe { table_alloc(layout) } as *mut LSlot;
+        Box::new(LTable { ptr, len: n, shift: 64 - bits, count: Count::new() })
     }
 
     #[inline(always)]
@@ -2038,7 +2206,7 @@ impl LTable {
 
 impl Drop for LTable {
     fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr as *mut u8, Self::layout(self.len)) };
+        unsafe { table_free(self.ptr as *mut u8, Self::layout(self.len)) };
     }
 }
 
@@ -2259,69 +2427,43 @@ impl LGrowJob {
             let s_hi = (s_lo + self.stripe).min(old_t.len + PROBE_MAX);
             let d_lo = s_lo.min(old_t.len) << self.diff;
             let d_hi = s_hi.min(old_t.len) << self.diff;
-            // 8-slot prefetch ring hides L2/L3 latency when scattering into `new_t`.
-            const RING: usize = 8;
-            type LRingItem = ([u64; 4], [u32; 7], u32, u64, usize);
-            let mut ring: [LRingItem; RING] = [([0u64; 4], [0u32; 7], 0, 0, 0); RING];
-            let mut rlen = 0usize;
-            let flush_one = |item: LRingItem,
-                             local_copied: &mut usize,
-                             local_ov: &mut Vec<LongOverflow>| {
-                let (k, tv, m, h, mut j) = item;
-                if j >= d_lo && j < d_hi {
-                    while j < d_hi {
-                        let d = new_t.slot(j);
-                        if d.meta.load(Ordering::Relaxed) == 0 {
-                            for (dst, &val) in d.k.iter().zip(k.iter()) {
-                                dst.store(val, Ordering::Relaxed);
-                            }
-                            for (dst, &val) in d.toks.iter().zip(tv.iter()) {
-                                dst.store(val, Ordering::Relaxed);
-                            }
-                            d.meta.store(m, Ordering::Relaxed);
-                            *local_copied += 1;
-                            return;
+            // as in `GrowJob::help`
+            if d_lo < d_hi {
+                new_t.slot(d_lo).meta.store(0, Ordering::Relaxed);
+            }
+            let mut at = s_lo;
+            while at < s_hi {
+                let n = (s_hi - at).min(64);
+                let mut used = 0u64;
+                for k in 0..n {
+                    used |= ((old_t.slot(at + k).meta.load(Ordering::Acquire) != 0) as u64) << k;
+                }
+                while used != 0 {
+                    let s = old_t.slot(at + used.trailing_zeros() as usize);
+                    used &= used - 1;
+                    let mut sp = 0u32;
+                    while s.meta.load(Ordering::Acquire) == 1 {
+                        spin_or_yield(&mut sp);
+                    }
+                    let k = std::array::from_fn(|i| s.k[i].load(Ordering::Relaxed));
+                    let h = hash32(k);
+                    let mut j = (h >> new_t.shift) as usize;
+                    if j >= d_lo {
+                        while j < d_hi && new_t.slot(j).meta.load(Ordering::Relaxed) != 0 {
+                            j += 1;
                         }
-                        j += 1;
+                    }
+                    if j >= d_lo && j < d_hi {
+                        // SAFETY: a published slot never changes, and slots
+                        // `d_lo..d_hi` of the new table are this thread's.
+                        unsafe { std::ptr::copy_nonoverlapping(s as *const LSlot, new_t.ptr.add(j), 1) };
+                        local_copied += 1;
+                    } else {
+                        let toks = std::array::from_fn(|i| s.toks[i].load(Ordering::Relaxed));
+                        local_ov.push((k, toks, s.meta.load(Ordering::Relaxed), h));
                     }
                 }
-                local_ov.push((k, tv, m, h));
-            };
-            for i in s_lo..s_hi {
-                let s = old_t.slot(i);
-                let mut m = s.meta.load(Ordering::Acquire);
-                let mut sp = 0u32;
-                while m == 1 {
-                    spin_or_yield(&mut sp);
-                    m = s.meta.load(Ordering::Acquire);
-                }
-                if m < 2 {
-                    continue;
-                }
-                let k = [
-                    s.k[0].load(Ordering::Relaxed),
-                    s.k[1].load(Ordering::Relaxed),
-                    s.k[2].load(Ordering::Relaxed),
-                    s.k[3].load(Ordering::Relaxed),
-                ];
-                let mut tv = [0u32; 7];
-                for (dst, src) in tv.iter_mut().zip(s.toks.iter()) {
-                    *dst = src.load(Ordering::Relaxed);
-                }
-                let h = hash32(k);
-                let j = (h >> new_t.shift) as usize;
-                if j >= d_lo && j < d_hi {
-                    prefetch_write(new_t.slot(j) as *const LSlot as *const u8);
-                }
-                let slot = rlen & (RING - 1);
-                if rlen >= RING {
-                    flush_one(ring[slot], &mut local_copied, &mut local_ov);
-                }
-                ring[slot] = (k, tv, m, h, j);
-                rlen += 1;
-            }
-            for idx in rlen.saturating_sub(RING)..rlen {
-                flush_one(ring[idx & (RING - 1)], &mut local_copied, &mut local_ov);
+                at += n;
             }
             if !local_ov.is_empty() {
                 let mut g = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
@@ -2458,7 +2600,7 @@ impl SharedLongTable {
             }
         }
         let mut t = unsafe { &*tp };
-        if t.count.0.load(Ordering::Relaxed) * 8 >= t.len * 5 {
+        if t.count.get() * 8 >= t.len * 5 {
             if t.bits() < max_b {
                 self.grow_to(t, t.bits() + 1);
                 t = unsafe { &*self.cur.load(Ordering::Acquire) };
@@ -2493,17 +2635,7 @@ impl SharedLongTable {
                             dst.store(val, Ordering::Relaxed);
                         }
                         s.meta.store(pub_meta, Ordering::Release);
-                        let t_ptr = t as *const LTable as usize;
-                        PENDING_LONG.with(|c| {
-                            let (lp, cnt) = c.get();
-                            let v = if lp == t_ptr { cnt + 1 } else { 1 };
-                            if v >= 16 {
-                                t.count.0.fetch_add(v, Ordering::Relaxed);
-                                c.set((t_ptr, 0));
-                            } else {
-                                c.set((t_ptr, v));
-                            }
-                        });
+                        t.count.add_one();
                         return inline;
                     }
                     Err(cur) => m = cur,
@@ -2601,7 +2733,7 @@ impl SharedLongTable {
                 }
             }
         }
-        new.count.0.store(total, Ordering::Relaxed);
+        new.count.set(total);
         self.cur.store(newp, Ordering::Release);
         self.grow_job.store(std::ptr::null_mut(), Ordering::Release);
         job.finished.store(true, Ordering::Release);
@@ -2717,15 +2849,38 @@ mod long_table_tests {
         }
         assert_eq!(a.len(), 10);
         assert_eq!(b.len(), 0);
-        // Push past the 256-entry exact threshold into thread-local PENDING batching,
-        // then switch to table B and verify B does NOT inherit A's pending inserts.
+        // Many more, then switch to table B: neither count depends on the other.
         for i in 11u64..=300 {
             let (lo, hi) = (i, 1u64 << 56);
             a.put(lo, hi, hash(lo, hi), &[i as u32]);
         }
         b.put(999, 1u64 << 56, hash(999, 1u64 << 56), &[42]);
         assert_eq!(b.len(), 1);
-        assert!(a.len() >= 256 && a.len() <= 300);
+        assert_eq!(a.len(), 300);
+    }
+
+    /// One thread that uses several tokenizers in turn: every table still
+    /// grows, and keeps everything it was given.
+    #[test]
+    fn tables_grow_when_used_in_turn() {
+        let short: [SharedTable<3>; 3] = std::array::from_fn(|_| SharedTable::new(64));
+        let long: [SharedLongTable; 3] = std::array::from_fn(|_| SharedLongTable::new(64));
+        let n = 60_000u64;
+        let key = |i: u64| [i.wrapping_mul(0x9E37_79B9_7F4A_7C15), i, 0, 20 << 56];
+        for i in 1..=n {
+            for (a, b) in short.iter().zip(&long) {
+                a.put(i, 5 << 56, hash(i, 5 << 56), &[i as u32]);
+                b.put(key(i), hash32(key(i)), &[i as u32, 7]);
+            }
+        }
+        for (a, b) in short.iter().zip(&long) {
+            let lost = (1..=n).filter(|&i| a.get(i, 5 << 56, hash(i, 5 << 56)).is_none()).count();
+            assert!(lost * 1000 <= n as usize, "{lost} of {n} words lost");
+            assert_eq!(a.len() + lost, n as usize);
+            let mut out = Vec::new();
+            let lost = (1..=n).filter(|&i| !matches!(b.get_into(key(i), hash32(key(i)), &mut out), LongHit::Hit)).count();
+            assert!(lost * 1000 <= n as usize, "{lost} of {n} long words lost");
+        }
     }
 
     #[test]

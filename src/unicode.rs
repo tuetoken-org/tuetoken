@@ -239,7 +239,9 @@ pub fn classify_fine(cp: u32) -> u8 {
     if is_mark(cp) {
         b'm'
     } else if is_letter(cp) {
-        if is_upper(cp) {
+        // titlecase letters (Lt) are uppercase-only in the CamelCase grammar
+        // (`[\p{Lu}\p{Lt}..]` but not `[\p{Ll}..]`)
+        if is_upper(cp) || matches!(cp, 0x01C5 | 0x01C8 | 0x01CB | 0x01F2 | 0x1F88..=0x1F8F | 0x1F98..=0x1F9F | 0x1FA8..=0x1FAF | 0x1FBC | 0x1FCC | 0x1FFC) {
             b'U'
         } else if is_lower(cp) {
             b'l'
