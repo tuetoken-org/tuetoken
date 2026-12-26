@@ -1,25 +1,26 @@
-"""tuetoken — a fast Rust/PyO3 BPE tokenizer.
+"""tuetoken: a fast tokenizer for language models, with a core written in Rust.
 
-Loads any HuggingFace ``tokenizer.json`` (ByteLevel + byte_fallback/SentencePiece)
-and beats tiktoken/HF on encode and decode, with an O(n) streaming merger that
-keeps adversarial (no-merge) inputs from blowing up.
+It gives the same token ids as Hugging Face `transformers` / `tokenizers` and
+OpenAI's `tiktoken`, and refuses to load a tokenizer that it cannot reproduce.
 
-Two entry points:
+`AutoTokenizer` does what `transformers.AutoTokenizer` does: special tokens, chat
+templates, padding and truncation.
 
-  * `Tokenizer` — the fast core: ordinary (special-token-unaware) encode/decode.
+    from tuetoken import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
+    batch = tok(["Hello world", "Hi"], padding=True, return_tensors="np")
 
-        from tuetoken import Tokenizer
-        tok = Tokenizer.from_tiktoken("cl100k_base")        # or from_pretrained(repo)
-        ids = tok.encode_ordinary("hello world")            # <|...|> -> literal bytes
+`Tokenizer` is the core: text to ids and back, for OpenAI's encodings, whole
+corpora and token counts.
 
-  * `AutoTokenizer` — a HF-compatible wrapper over that core: special-token-aware
-    `encode`, `__call__` (padding/truncation/return_tensors), `decode`,
-    `apply_chat_template`. Drop-in for `transformers.AutoTokenizer` on LLMs.
+    from tuetoken import Tokenizer
+    enc = Tokenizer.from_tiktoken("o200k_base")
+    ids = enc.encode_ordinary("Hello world")
 
-        from tuetoken import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-7B-Instruct")
-        ids = tok.apply_chat_template([{"role": "user", "content": "hi"}],
-                                      add_generation_prompt=True)
+`patch_transformers()` makes the tokenizers of `transformers` themselves faster,
+without other changes to the code; vLLM has `--tokenizer-mode tuetoken`.
+
+Guide: https://github.com/tuetoken-org/tuetoken#readme
 """
 from ._core import DecodeStream, Tokenizer, __version__
 from ._auto import AutoTokenizer

@@ -1,5 +1,10 @@
 # tuetoken
 
+[![PyPI](https://img.shields.io/pypi/v/tuetoken)](https://pypi.org/project/tuetoken/)
+[![Python versions](https://img.shields.io/pypi/pyversions/tuetoken)](https://pypi.org/project/tuetoken/)
+[![CI](https://github.com/tuetoken-org/tuetoken/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tuetoken-org/tuetoken/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/tuetoken-org/tuetoken/blob/main/LICENSE)
+
 **The fastest BPE tokenizer for modern LLMs: 4.5 GB/s cold, up to 9.0 GB/s warm — 2.5–24× faster than `gigatoken`, 71× faster than `tiktoken`, and up to 4,381× faster than 🤗 `tokenizers`/`transformers`.**
 
 tuetoken is a BPE tokenizer with a fast, safe Rust core. It is a drop-in replacement
@@ -13,52 +18,124 @@ base64, minified code) where other tokenizers degrade to O(n²).
 ```python
 from tuetoken import AutoTokenizer
 
-tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-7B-Instruct")
-out = tok.apply_chat_template(messages, add_generation_prompt=True)   # {"input_ids", "attention_mask"}
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
+
+tok("Hello world").input_ids                                      # [9707, 1879]
+tok(["Hello world", "Hi"], padding=True, return_tensors="np")     # padded arrays; "pt" for tensors
+
+messages = [{"role": "user", "content": "Hi!"}]
+tok.apply_chat_template(messages, add_generation_prompt=True)     # input_ids and attention_mask
 ```
 
 Detection is 100% config-driven (the model's `tokenizer.json`, never its name), so
 the same code works across families: Llama, Qwen, Mistral/Mixtral, DeepSeek, Gemma,
 Phi, GPT-OSS, GLM, Kimi, Whisper, and more.
 
+**Contents:** [Install](#install) ·
+[Three ways to use it](#three-ways-to-use-it) ·
+[vLLM](#vllm) ·
+[Performance](#performance) ·
+[AutoTokenizer](#autotokenizer) ·
+[Tokenizer](#tokenizer) ·
+[Whisper](#whisper) ·
+[Threads and memory](#threads-and-memory) ·
+[Supported models](#supported-models) ·
+[Development](#development) ·
+[Changelog](https://github.com/tuetoken-org/tuetoken/blob/main/CHANGELOG.md)
+
 ## Install
 
 ```bash
-pip install tuetoken
-```
-Build from source (development, or a platform with no prebuilt wheel):
-
-```bash
-git clone https://github.com/tuetoken-org/tuetoken && cd tuetoken
-pip install maturin
-maturin develop --release
-```
-### vLLM & `transformers` zero-code-change integration
-
-tuetoken ships a `vllm.general_plugins` entry point, so vanilla upstream vLLM
-discovers it automatically after `pip install tuetoken` — no vLLM fork needed:
-
-```bash
-# Option 1: explicit tokenizer mode
-vllm serve Qwen/Qwen3-8B --tokenizer-mode tuetoken
-
-# Option 2: process-global patch (covers all HF-backed modes + DecodeStream)
-VLLM_USE_TUETOKEN=1 vllm serve Qwen/Qwen3-8B
+pip install "tuetoken[auto]"    # with what models from Hugging Face need: downloads, chat templates, NumPy
+pip install tuetoken            # the tokenizer alone, without dependencies
 ```
 
-For HF `transformers`, SGLang, or custom inference servers, call `patch_transformers()`
-once at startup to accelerate `encode`, `__call__`, `decode`, `batch_decode`, and
-`tokenizers.decoders.DecodeStream` (failing closed to stock HF on unsupported models):
+The second line is enough if `transformers` or vLLM is installed already, or for OpenAI's
+encodings and tokenizer files on disk.
+
+There are ready-made wheels for CPython 3.10 to 3.14 on Linux (x86-64), macOS (Apple
+silicon) and Windows (x64). Elsewhere, such as on ARM Linux, pip builds tuetoken from
+source, which takes a [Rust toolchain](https://rustup.rs) and a few minutes.
+
+## Three ways to use it
+
+**1. Keep `transformers`, only faster.** One call at the start of the program:
 
 ```python
 import tuetoken
 tuetoken.patch_transformers()
 
 from transformers import AutoTokenizer
-tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")  # accelerated by tuetoken
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")    # class and interface of transformers, encoding by tuetoken
 ```
 
-## Performances
+Every tokenizer in the process encodes and decodes with tuetoken from then on, and so does
+`tokenizers.decoders.DecodeStream`. The results are the same, down to warnings and errors, also
+after you add tokens or change a setting. Calls with options that tuetoken does not have (two
+texts per row, offsets, `stride`, split words) and tokenizers that it cannot reproduce go on as
+before. `tuetoken.unpatch_transformers()` undoes it. This is also the way for SGLang and for
+servers of your own.
+
+`tuetoken.attach_tuetoken(tok)` says whether a tokenizer is one of the fast ones. If not, the
+logger `tuetoken` has the reason, on level `DEBUG`.
+
+**2. `tuetoken.AutoTokenizer`** has the same interface without needing `transformers`: see
+[AutoTokenizer](#autotokenizer).
+
+**3. `tuetoken.Tokenizer`** is the core, for OpenAI's encodings, whole corpora and token
+counts: see [Tokenizer](#tokenizer).
+
+## vLLM
+
+Install tuetoken next to vLLM, and vLLM finds it as a plugin; no fork is needed:
+
+```bash
+vllm serve Qwen/Qwen3-8B --tokenizer-mode tuetoken
+
+# or for every tokenizer mode that is built on transformers:
+TUETOKEN_PATCH_TRANSFORMERS=1 vllm serve Qwen/Qwen3-8B
+```
+
+Tokens and answers stay the same. If tuetoken cannot reproduce the tokenizer of a model,
+vLLM uses the original one and logs a warning. Tested with vLLM 0.35 and 0.36.
+
+How much it helps depends on the traffic. In short chats the GPU does nearly all of the work,
+and the speed is the same. With long prompts that vLLM has in its prefix cache, the
+tokenizer is what the user waits for:
+
+| Questions about 4 documents of about 15,000 tokens | 🤗 `tokenizers` | tuetoken 0.1.14 |
+|---|---:|---:|
+| Requests per second, 32 users | 73.7 | **102.3** |
+| Time to first token, 32 users: median / 99th percentile | 389 / 496 ms | **210 / 282 ms** |
+| Time to first token, a single user | 88 ms | **22 ms** |
+| `/tokenize` with 60,000 characters | 64 ms | **3.6 ms** |
+
+<sub>vLLM 0.36.0, Qwen2.5-0.5B-Instruct on an RTX A4000, English documents, medians of 4 rounds.</sub>
+
+## Performance
+
+### By language
+
+![Speed by language: encoding and decoding with tuetoken, Hugging Face tokenizers and tiktoken](https://raw.githubusercontent.com/tuetoken-org/tuetoken/main/tools/bench/bench_languages.png)
+
+How many times as fast tuetoken 0.1.14 is as the faster one of 🤗 `tokenizers` 1.0.1 and
+`tiktoken` 0.14.0, with the same ids from all three:
+
+| `o200k_base` | English | German | Russian | Arabic | Chinese | Japanese |
+|---|---:|---:|---:|---:|---:|---:|
+| Encode new text, 1 thread | 3.3× | 2.8× | 2.6× | 2.8× | 3.0× | 3.0× |
+| Encode new text, 10 threads | 8.8× | 6.2× | 4.3× | 5.5× | 5.0× | 5.2× |
+| Encode the same text again, 1 thread | 5.7× | 8.0× | 7.1× | 6.6× | 3.0× | 2.9× |
+| Encode the same text again, 10 threads | 20× | 19× | 17× | 19× | 5.6× | 5.5× |
+| Encode new text into NumPy arrays, 1 thread | 2.3× | 2.3× | 2.3× | 2.3× | 2.5× | 2.5× |
+| Encode new text into NumPy arrays, 10 threads | 2.5× | 2.1× | 2.2× | 2.3× | 1.8× | 1.9× |
+| Decode, 1 thread | 4.9× | 5.1× | 4.0× | 4.7× | 3.8× | 4.2× |
+| Decode, 10 threads | 14× | 17× | 6.8× | 7.1× | 8.3× | 7.5× |
+
+20 MB of web documents per language (FineWeb-Edu, FineWeb-2) on 10 threads of an AMD EPYC
+7K62. New text comes to a fresh process; after that, tuetoken remembers the words it has seen.
+[`tools/bench/bench_languages.py`](https://github.com/tuetoken-org/tuetoken/blob/main/tools/bench/bench_languages.py)
+runs it again on your machine.
 
 ![Performances](https://raw.githubusercontent.com/tuetoken-org/tuetoken/main/bench_tokenizers.png)
 
@@ -78,47 +155,157 @@ tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")  # accelerated by tuetoken
 | **Whisper batch decode** (`whisper-large-v3`, `decode_with_timestamps`) | **0.098 ms** | — | — | 31.67 ms | **323× vs HF** |
 | **1 MB byte offsets** (`encode_with_offsets_buffer`, Qwen2.5) | **1.16 ms** | — | — | 249.4 ms | **215× vs HF** |
 
-## Drop-in `AutoTokenizer`
+<sub>Measured with version 0.1.10 by
+[`tools/bench/bench_vs_all.py`](https://github.com/tuetoken-org/tuetoken/blob/main/tools/bench/bench_vs_all.py):
+Python 3.12.9, `tiktoken` 0.12.0, `tokenizers` 0.22.2, `transformers` 4.57.6.</sub>
 
-The full 🤗 API, byte-exact with `transformers.AutoTokenizer`:
+### The right call for the job
+
+| You need | Use |
+|---|---|
+| the ids of one text or chat | `tok(text)`, `tok.apply_chat_template(messages)`, `enc.encode_ordinary(text)` |
+| the ids of many texts | `tok(texts)` or `enc.encode_ordinary_batch(texts)`: in parallel, faster than a loop |
+| arrays for a model | `tok(texts, padding=True, return_tensors="np")`: no Python object per token |
+| a whole corpus | `enc.encode_ordinary_to_buffer([data], separator=...)` or `enc.encode_file_to_buffer(path)` |
+| only the number of tokens | `count_tokens`, `count_tokens_batch`, `count_tokens_file` |
+| a text that fits into a limit | `truncate`: encodes only about as much as it keeps |
+| the text of a running generation | `decode_stream()` |
+
+## AutoTokenizer
+
+The interface of `transformers.AutoTokenizer`, with the same ids and texts:
 
 ```python
 from tuetoken import AutoTokenizer
-tok = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
 
-tok.encode("Hello <|eot_id|> world")                 # special-token aware -> list[int]
-tok.decode(ids, skip_special_tokens=True)            # -> str
-tok(texts, padding=True, truncation=True,            # batch dict: input_ids + attention_mask
-    max_length=512, return_tensors="np")             #   (also "pt" for torch)
-tok.apply_chat_template(messages, add_generation_prompt=True)  # -> {input_ids, attention_mask}
-tok.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)  # -> list[int]
-tok.batch_decode(...) ; tok.convert_ids_to_tokens(...) ; tok.tokenize(...)
-tok.bos_token_id ; tok.eos_token ; tok.pad_token_id ; tok.vocab_size
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")    # or a directory with the files of a model
+
+ids = tok.encode("Hello <|im_end|> world")              # special tokens are recognized
+text = tok.decode(ids, skip_special_tokens=True)
+texts = tok.batch_decode([ids, ids])
+
+batch = tok(["Hello world", "Hi"], padding=True, truncation=True, max_length=512, return_tensors="np")
+batch.input_ids.shape                                   # (2, 2); batch["input_ids"] works too
+
+messages = [{"role": "user", "content": "Hi!"}]
+tok.apply_chat_template(messages, add_generation_prompt=True)                      # input_ids, attention_mask
+tok.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)   # only the ids
+tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)      # the text
+
+tok.tokenize("Hello world")                             # ['Hello', 'Ġworld']
+tok.eos_token, tok.eos_token_id, tok.pad_token_id, len(tok)
 ```
 
-This matches `transformers.AutoTokenizer` token-for-token across byte-level models
-(Llama, Qwen, DeepSeek, …), SentencePiece models (Mistral, Phi-3, CodeLlama, …),
-and OpenAI Whisper models (`whisper-tiny` through `whisper-large-v3-turbo`,
-`distil-whisper`, and legacy `vocab.json`+`merges.txt` checkpoints).
+`padding`, `truncation`, `max_length`, `padding_side` and `pad_to_multiple_of` mean what
+they mean in `transformers`. A few things differ:
 
+- If a model names no token to pad with, its end-of-sequence token is used.
+- Arrays and tensors are always filled up to one length.
+- `vocab_size` counts the added tokens too, like `len(tok)`, and `all_special_ids` has every
+  token marked as special, not only those with a name.
+- DeepSeek's texts start with the BOS token that the config of the model asks for, as in
+  `transformers` 4. Version 5 leaves it out. `tok.add_bos_token = False` does so here.
+- The vocabulary cannot be changed, and there is no `pad()`, `save_pretrained()`,
+  `return_offsets_mapping` or `split_special_tokens`. If you need these, use
+  `patch_transformers()`: there, everything that `transformers` can do stays.
 
-### Whisper ASR tokenization
+Chat templates see the same tools, documents and functions as in `transformers`, so tool calls,
+dates and `enable_thinking=False` work as there:
 
-Whisper models ship 1,609 `<|...|>` added tokens (languages, tasks, and 1,501
-timestamp tokens `<|0.00|>`..`<|30.00|>`). tuetoken accelerates both encoding
-(SIMD `<|` prefilter bypassing Aho-Corasick on plain text + SIMD BPE) and
-decoding (all-Rust special-token filtering, `<|startofprev|>` prompt stripping,
-and multi-segment `decode_with_timestamps=True` rollover accumulation), with
-full `WhisperTokenizerFast` parity (`set_prefix_tokens`, `prefix_tokens`,
-`get_decoder_prompt_ids`, `get_prompt_ids`, `timestamp_ids`, `output_offsets`,
-`normalize`, `basic_normalize`):
+```python
+weather = {"type": "function", "function": {"name": "weather", "description": "The weather in a city",
+           "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+tok.apply_chat_template(messages, tools=[weather], add_generation_prompt=True, enable_thinking=False)
+
+started = messages + [{"role": "assistant", "content": "Hello, I am"}]
+tok.apply_chat_template(started, continue_final_message=True)      # the model goes on after "I am"
+```
+
+More of what it can do:
+
+```python
+long_text = "tuetoken makes tokens. " * 1000
+
+tok.count_tokens(long_text)                                        # 6001
+short = tok.truncate(long_text, 512)                               # side="left" keeps the end
+parts = tok.chunk_text(long_text, max_tokens=512, overlap=64)      # overlapping pieces, for retrieval
+
+stream = tok.decode_stream(skip_special_tokens=True)               # while a model generates
+for token_id in ids:
+    print(stream.step(token_id), end="")
+print(stream.flush())
+```
+
+A stream never shows half a character: an emoji or a Chinese character that is spread over
+several tokens appears when it is complete.
+
+## Tokenizer
+
+The core: text to ids and back. It loads OpenAI's encodings, a model from Hugging Face or a
+`tokenizer.json`:
+
+```python
+from tuetoken import Tokenizer
+
+enc = Tokenizer.from_tiktoken("o200k_base")             # or "cl100k_base", "gpt2", "gpt-4o", ...
+enc = Tokenizer.from_pretrained("Qwen/Qwen3-8B")
+enc = Tokenizer("tokenizer.json")
+```
+
+The `tiktoken` package is not needed: the first call downloads OpenAI's file, checks it and
+keeps it in `~/.cache/tuetoken`.
+
+```python
+enc = Tokenizer.from_tiktoken("o200k_base")
+
+ids = enc.encode_ordinary("Hello world")                # [13225, 2375]
+enc.decode(ids)                                         # 'Hello world'
+enc.count_tokens("Hello world")                         # 2
+enc.encode_ordinary_batch(["Hello world", "Hi"])        # [[13225, 2375], [12194]], in parallel
+enc.decode_batch([[13225, 2375], [12194]])              # ['Hello world', 'Hi']
+```
+
+`Tokenizer` reads special tokens such as `<|endoftext|>` as plain characters, so nobody can
+smuggle them in with a text (`encode_ordinary` in `tiktoken`). `AutoTokenizer` recognizes them.
+
+### Corpora and training data
+
+Bytes from a file go in, one flat NumPy array comes out: encoded in parallel, with no Python
+object per token and no copy.
+
+```python
+data = b"First document<|endoftext|>Second document"
+out = enc.encode_ordinary_to_buffer([data], separator=b"<|endoftext|>", num_threads=0)
+ids, offsets = out["data"], out["offsets"]
+ids[offsets[1]:offsets[2]]                              # the ids of the second document
+
+out = enc.encode_file_to_buffer("corpus.txt", separator=b"<|endoftext|>")   # reads the file itself
+enc.count_tokens_file("corpus.txt")
+```
+
+`separator` splits the input into documents, as `data.split(separator)` would.
+`dtype="uint16"` halves the memory, for vocabularies of up to 65,536 ids such as GPT-2's.
+
+```python
+batch = enc.encode_batch(["Hello world", "Hi"], max_length=512, pad_id=0)   # input_ids, attention_mask
+
+ids, offsets = enc.encode_with_offsets("Hello café")    # where each token is, in bytes of the text
+enc.encode_with_offsets_buffer("Hello café")            # the same as arrays, for long texts
+```
+
+## Whisper
+
+Whisper models have 1,501 timestamp tokens (`<|0.00|>` to `<|30.00|>`) and rules of their own
+for prompts. `AutoTokenizer` does what `WhisperTokenizerFast` does, with `set_prefix_tokens`,
+`get_decoder_prompt_ids`, `get_prompt_ids`, `timestamp_ids`, `output_offsets`, `basic_normalize`
+and `normalize` (this last one takes OpenAI's rules for English from `transformers`):
 
 ```python
 from tuetoken import AutoTokenizer
 
 tok = AutoTokenizer.from_pretrained("openai/whisper-large-v3-turbo", language="spanish", task="transcribe")
-batch = tok(utterances, padding=True, return_tensors="np")
-texts = tok.batch_decode(token_ids, skip_special_tokens=True, decode_with_timestamps=True)
+batch = tok(["Hola, ¿qué tal?", "Muy bien."], padding=True, return_tensors="np")
+texts = tok.batch_decode(batch.input_ids, skip_special_tokens=True, decode_with_timestamps=True)
 ```
 
 | `openai/whisper-large-v3-turbo` | Apple M4 Max (vs 🤗 `WhisperTokenizerFast`) | Ubuntu Zen 4 x86_64 (vs bare 🤗 `tokenizers` Rust) |
@@ -131,91 +318,79 @@ texts = tok.batch_decode(token_ids, skip_special_tokens=True, decode_with_timest
 | Decode 1K sequences (`decode_with_timestamps=True`) | **151.3x** (0.42 ms vs 64.01 ms) | **7.8x** (0.56 ms vs 4.37 ms) |
 | Decode 10K sequences (`skip_special_tokens=True`) | **51.2x** (1.39 ms vs 71.32 ms) | **9.5x** (2.28 ms vs 21.75 ms) |
 
-## OpenAI / tiktoken encodings
+## Threads and memory
 
-tuetoken loads OpenAI's encodings natively, with no `tiktoken` dependency, and is
-faster than tiktoken itself: 4-7x on a single prompt and up to 52x on a whole corpus:
+- **Threads.** `num_threads=0`, the default, uses every CPU that the process may use
+  (`RAYON_NUM_THREADS` changes that). Texts of 256 KB and more are split over several
+  threads as well.
+- **The GIL** is released for batches and for texts of 8 KB and more, so other Python threads go
+  on. One tokenizer can be shared by any number of threads.
+- **Processes.** Tokenizers can be pickled and sent to worker processes
+  (`datasets.map(num_proc=...)`). After a `fork()`, a child of a process that already worked in
+  parallel uses one thread; for more, start workers with `spawn`.
+- **Memory.** A tokenizer remembers the words it has seen, which makes later calls faster and
+  never changes a result. This takes up to 128 MB (`enc.cache_limit_mb`,
+  `enc.set_cache_limit_mb(512)`; 0 turns it off). Up to 64 MB of result memory is kept for the
+  next call.
+- **The first call** starts the threads and learns the first words. `tok.warmup(texts)` does
+  that before a server takes requests; it is never needed for correct results.
 
-```python
-from tuetoken import Tokenizer
-enc = Tokenizer.from_tiktoken("cl100k_base")   # also "o200k_base", "gpt2", ...
-enc.encode_ordinary("Hello world")             # list[int]
-```
+Environment variables, all optional:
 
-## Lower-level core
+| Variable | Effect |
+|---|---|
+| `TUETOKEN_PATCH_TRANSFORMERS=1` | vLLM: use tuetoken in every tokenizer mode built on `transformers` (`VLLM_USE_TUETOKEN=1` does the same) |
+| `RAYON_NUM_THREADS=8` | the number of threads for `num_threads=0` |
+| `TUETOKEN_DOWNLOAD_TIMEOUT=60` | seconds to wait for OpenAI's files (30 if not set) |
+| `TUETOKEN_RAW_OBJECTS=0` | make Python lists and strings only with the GIL held. On Linux with CPython 3.12 to 3.14, large batches are otherwise written without it, which is faster |
 
-`Tokenizer` is the raw BPE engine (no special tokens or chat templates; that is what
-`AutoTokenizer` is for). Reach for it when you only need fast token ids or counts:
-
-```python
-from tuetoken import Tokenizer
-enc = Tokenizer.from_pretrained("Qwen/Qwen2.5-7B-Instruct")   # or Tokenizer("tokenizer.json")
-
-enc.encode_ordinary("Hello world")                # list[int]
-enc.encode_ordinary_batch(texts, num_threads=0)   # parallel (0 = all cores), GIL released
-enc.decode(ids) ; enc.count_tokens("Hi") ; len(enc)
-```
-
-For ML pipelines there are zero-copy numpy paths, a padded training-batch helper, and
-byte-span offsets:
-
-```python
-import numpy as np
-arr   = np.frombuffer(enc.encode_to_bytes(text), dtype=np.uint32)   # skip per-token boxing
-text  = enc.decode(arr)                                             # zero-copy 1D/2D buffer decode
-batch = enc.encode_batch(texts, max_length=512, pad_id=0)           # input_ids + attention_mask
-ids, offsets = enc.encode_with_offsets("Hello café")                # exact byte spans
-obuf  = enc.encode_with_offsets_buffer("Hello café")                # zero-copy uint32 + int64[N, 2]
-short = enc.truncate(long_text, 512, side="right")                  # O(max_tokens) right or left
-parts = enc.chunk_text(long_text, max_tokens=512, overlap=64)       # overlapping token chunks
-ds    = enc.decode_stream(); out = ds.step(tok_id) + ds.flush()     # incremental UTF-8 stream
-fbuf  = enc.encode_file_to_buffer("corpus.txt", separator=b"\n")    # zero-copy mmap file encode
-```
-
-Tokenizing a whole corpus: pass `bytes` straight from disk (no UTF-8 conversion in
-Python) and get one flat array back, built in parallel and handed to numpy without
-a copy:
-
-```python
-data = open("corpus.txt", "rb").read()
-out  = enc.encode_ordinary_to_buffer([data], separator=b"<|endoftext|>")
-ids, offsets = out["data"], out["offsets"]           # doc i = ids[offsets[i]:offsets[i+1]]
-```
-
-`separator=` splits each input into documents inside Rust (same result as
-`data.split(b"<|endoftext|>")`, one row per piece, without building a Python list);
-`count_tokens_batch` takes it too. Pass `[data]` without a separator to encode one
-big document. `dtype="uint16"` returns 2-byte ids (half the memory, ready for
-`np.memmap`-style training data) when the vocabulary has at most 65,536 ids, as GPT-2's
-does.
-
-Every chunk is resolved with one probe into a table shared by all threads: it
-starts with the vocabulary's own chunks, and anything else is merged once and
-added (grows on demand, 128 MB cap by default; longer results go to a side map
-of up to a quarter of that): `enc.set_cache_limit_mb(512)`, `enc.cache_limit_mb`,
-`enc.learned_entries`.
-
-## Coverage
+## Supported models
 
 tuetoken works with essentially every modern LLM and ASR BPE tokenizer: ByteLevel BPE (Llama,
 Qwen, DeepSeek, Mistral/Mixtral, GPT-OSS, GLM, Phi, OLMo, Yi, Whisper, …), SentencePiece
-(Llama-2, Mistral, Phi-3, CodeLlama, Gemma, …), and OpenAI/tiktoken encodings. We
-extend coverage constantly; if a tokenizer you need isn't supported yet, please open
-an issue.
+(Llama-2, Mistral, Phi-3, CodeLlama, Gemma, …), and OpenAI/tiktoken encodings. Besides
+`tokenizer.json` it reads Mistral's `tekken.json`, `vocab.json` with `merges.txt`, and
+`tiktoken.model` (Kimi; `AutoTokenizer.from_tiktoken_model` for others). WordPiece (BERT) and
+Unigram (T5, XLM-RoBERTa) are not supported.
 
 Anything tuetoken can't reproduce exactly **fails closed** (raises at load) rather
-than mistokenizing, so you never get silently wrong tokens.
+than mistokenizing, so you never get silently wrong tokens. If a tokenizer you need is
+missing, please [open an issue](https://github.com/tuetoken-org/tuetoken/issues).
 
-## Linear-time on any input
+### Linear time on any input
 
 Classic BPE is O(n²) per chunk and collapses on long, poorly-merging content (random
 identifiers, hashes, base64, minified code), tiktoken included. tuetoken's merger is
 O(n), so adversarial inputs that hang other tokenizers for minutes stay in the
 millisecond range, byte-identical.
 
-## Correctness
+### Correctness
 
-Every claim above is validated byte-exact against the reference tokenizers
-(`transformers`, `tokenizers`, `tiktoken`) on a large, adversarial corpus. That is the
-only reason those libraries appear in the **test** dependencies; they are **not**
-runtime dependencies of tuetoken.
+The ids are compared with the reference tokenizers (`transformers`, `tokenizers`, `tiktoken`)
+before every release: for 0.1.14 on 132 million characters in 8 languages, for 32 model families,
+and on Linux, Windows and macOS, x86 and ARM. The
+[tests](https://github.com/tuetoken-org/tuetoken/tree/main/tests) also compare thousands of
+combinations of padding and truncation options, and the decoding of cut-off and random ids. The
+reference libraries are needed only there, never to run tuetoken.
+
+## Development
+
+```bash
+git clone https://github.com/tuetoken-org/tuetoken && cd tuetoken
+python -m venv .venv && source .venv/bin/activate
+pip install maturin pytest
+maturin develop --release --extras test     # builds the Rust core and installs the package
+
+cargo test --release                        # the core
+pytest tests/test_auto_tokenizer.py tests/test_loading.py tests/test_patch_transformers.py tests/test_whisper.py tests/test_docs.py
+```
+
+These tests need no network; [`tests/`](https://github.com/tuetoken-org/tuetoken/tree/main/tests)
+has more of them, with real models.
+
+Bug reports with a text and the name of the model are especially welcome:
+[issues](https://github.com/tuetoken-org/tuetoken/issues).
+
+## License
+
+[MIT](https://github.com/tuetoken-org/tuetoken/blob/main/LICENSE)
