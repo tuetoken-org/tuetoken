@@ -2143,17 +2143,47 @@ fn camel_slow(b: &[u8], base: usize, contractions: bool, max_digits: u32, flags:
     (starts & x.valid, bad & x.valid, out_flags)
 }
 
+/// A full block with non-ASCII characters. On ARM it is kept out of the scan
+/// loop: with less code in it, the loop holds more of its constants in
+/// registers.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn camel_multibyte<S: Simd, const C_MODE: u8, const K: u32>(avail: &[u8], doc_len: usize, base: usize, contractions: bool, max_digits: u32, flags: u32, mut m: Classes) -> Option<(u64, u64, u32)> {
+    let v = S::load64(avail.as_ptr().add(base));
+    let mut x = Ext::default();
+    if !resolve_block::<S>(v, avail, doc_len, base, u64::MAX, flags, G_CAMEL, &mut m, &mut x) {
+        return None;
+    }
+    camel_fast::<true, C_MODE, K>(&avail[..doc_len], base, contractions, max_digits, flags, m, u64::MAX, x)
+}
+
 #[inline(always)]
 unsafe fn camel_block<S: Simd, const C_MODE: u8, const K: u32>(avail: &[u8], doc_len: usize, base: usize, contractions: bool, max_digits: u32, flags: u32, slow: &mut SlowCarry) -> (u64, u64, u32, bool) {
     let doc = &avail[..doc_len];
     if base + 64 < doc_len {
         if (flags & F_SLOW) == 0 {
             let v = S::load64(avail.as_ptr().add(base));
-            let mut m = S::classify_vec(v);
-            let mut x = Ext::default();
-            if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, u64::MAX, flags, G_CAMEL, &mut m, &mut x) {
-                if let Some((s, bad, nf)) = camel_fast::<true, C_MODE, K>(doc, base, contractions, max_digits, flags, m, u64::MAX, x) {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let m = S::classify_vec(v);
+                let fast = if m.na == 0 {
+                    camel_fast::<true, C_MODE, K>(doc, base, contractions, max_digits, flags, m, u64::MAX, Ext::default())
+                } else {
+                    camel_multibyte::<S, C_MODE, K>(avail, doc_len, base, contractions, max_digits, flags, m)
+                };
+                if let Some((s, bad, nf)) = fast {
                     return (s, bad, nf, true);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut m = S::classify_vec(v);
+                let mut x = Ext::default();
+                if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, u64::MAX, flags, G_CAMEL, &mut m, &mut x) {
+                    if let Some((s, bad, nf)) = camel_fast::<true, C_MODE, K>(doc, base, contractions, max_digits, flags, m, u64::MAX, x) {
+                        return (s, bad, nf, true);
+                    }
                 }
             }
         }
