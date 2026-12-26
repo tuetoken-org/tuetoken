@@ -289,19 +289,31 @@ def test_rows_of_a_few_tokens():
     assert want == [t.decode([i for i in r if i not in (199_999, 200_018)]) for r in rows]
 
 
+def shares(first, second, most):
+    """How many tokens of two texts stay, written down as Hugging Face's tokenizers do it."""
+    if first + second <= most:
+        return first, second
+    n1, n2 = sorted((first, second))
+    n2 = n1 if n1 > most else max(n1, most - n1)
+    if n1 + n2 > most:
+        n1 = most // 2
+        n2 = n1 + most % 2
+    return (n2, n1) if first > second else (n1, n2)
+
+
 def test_two_texts_per_row():
     t, rng = tok(), random.Random(7)
     firsts = ["", "a", "<|endoftext|>"] + [document(rng, rng.choice([3, 40, 500, 2500])) for _ in range(150)]
     seconds = rng.sample(firsts, len(firsts))
     ids = [[t.encode_special(x) for x in side] for side in (firsts, seconds)]
     parts, kinds = ([1, 2], [3], [4, 5]), [0, 0, 7, 0, 8, 1, 1]
-    for budget in (None, 0, 1, 2, 9, 64, 301):
+    for budget in (None, 0, 1, 2, 9, 64, 301, 507):
         for left in (False, True):
             rows, types = [], []
             for a, b in zip(*ids):
-                a, b = list(a), list(b)
-                while budget is not None and len(a) + len(b) > budget:
-                    (a if len(a) >= len(b) else b).pop(0 if left else -1)
+                if budget is not None:
+                    n = shares(len(a), len(b), budget)
+                    a, b = (x[len(x) - k:] if left else x[:k] for x, k in zip((a, b), n))
                 rows.append([1, 2, *a, 3, *b, 4, 5])
                 types.append([0, 0] + [7] * len(a) + [0] + [8] * len(b) + [1, 1])
             ones = [[1] * len(r) for r in rows]

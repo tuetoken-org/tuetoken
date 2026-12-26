@@ -22,43 +22,89 @@ from pathlib import Path
 _DOWNLOAD_TIMEOUT = float(os.environ.get("TUETOKEN_DOWNLOAD_TIMEOUT", "30"))
 _DOWNLOAD_RETRIES = 3
 
-# OpenAI model name -> encoding name mapping
-# Based on tiktoken.model.MODEL_TO_ENCODING
+# OpenAI model name -> encoding name, as in tiktoken.model (0.14.0).
 MODEL_TO_ENCODING = {
-    # GPT-2
-    "gpt2": "gpt2",
-    # GPT-3
-    "davinci": "r50k_base",
-    "curie": "r50k_base",
-    "babbage": "r50k_base",
-    "ada": "r50k_base",
-    "text-davinci-001": "r50k_base",
-    "text-curie-001": "r50k_base",
-    "text-babbage-001": "r50k_base",
-    "text-ada-001": "r50k_base",
-    "code-davinci-002": "p50k_base",
-    "code-cushman-001": "p50k_base",
-    "text-davinci-002": "p50k_base",
-    "text-davinci-003": "p50k_base",
-    "text-davinci-edit-001": "p50k_edit",
-    "code-davinci-edit-001": "p50k_edit",
-    # GPT-3.5 / GPT-4
-    "gpt-3.5-turbo": "cl100k_base",
-    "gpt-3.5": "cl100k_base",
-    "gpt-4": "cl100k_base",
-    "gpt-4-turbo": "cl100k_base",
-    "gpt-4-32k": "cl100k_base",
-    "text-embedding-ada-002": "cl100k_base",
-    "text-embedding-3-small": "cl100k_base",
-    "text-embedding-3-large": "cl100k_base",
-    # GPT-4o / o-series
-    "gpt-4o": "o200k_base",
-    "gpt-4o-mini": "o200k_base",
+    # reasoning models
     "o1": "o200k_base",
     "o1-mini": "o200k_base",
     "o1-preview": "o200k_base",
     "o3": "o200k_base",
     "o3-mini": "o200k_base",
+    "o4-mini": "o200k_base",
+    # chat
+    "gpt-5": "o200k_base",
+    "gpt-4.1": "o200k_base",
+    "gpt-4o": "o200k_base",
+    "gpt-4o-mini": "o200k_base",
+    "gpt-4": "cl100k_base",
+    "gpt-4-turbo": "cl100k_base",
+    "gpt-4-32k": "cl100k_base",
+    "gpt-3.5-turbo": "cl100k_base",
+    "gpt-3.5": "cl100k_base",
+    "gpt-35-turbo": "cl100k_base",  # Azure's name
+    # base models
+    "davinci-002": "cl100k_base",
+    "babbage-002": "cl100k_base",
+    # embeddings
+    "text-embedding-ada-002": "cl100k_base",
+    "text-embedding-3-small": "cl100k_base",
+    "text-embedding-3-large": "cl100k_base",
+    # retired: text
+    "text-davinci-003": "p50k_base",
+    "text-davinci-002": "p50k_base",
+    "text-davinci-001": "r50k_base",
+    "text-curie-001": "r50k_base",
+    "text-babbage-001": "r50k_base",
+    "text-ada-001": "r50k_base",
+    "davinci": "r50k_base",
+    "curie": "r50k_base",
+    "babbage": "r50k_base",
+    "ada": "r50k_base",
+    # retired: code
+    "code-davinci-002": "p50k_base",
+    "code-davinci-001": "p50k_base",
+    "code-cushman-002": "p50k_base",
+    "code-cushman-001": "p50k_base",
+    "davinci-codex": "p50k_base",
+    "cushman-codex": "p50k_base",
+    # retired: edit
+    "text-davinci-edit-001": "p50k_edit",
+    "code-davinci-edit-001": "p50k_edit",
+    # retired: embeddings
+    "text-similarity-davinci-001": "r50k_base",
+    "text-similarity-curie-001": "r50k_base",
+    "text-similarity-babbage-001": "r50k_base",
+    "text-similarity-ada-001": "r50k_base",
+    "text-search-davinci-doc-001": "r50k_base",
+    "text-search-curie-doc-001": "r50k_base",
+    "text-search-babbage-doc-001": "r50k_base",
+    "text-search-ada-doc-001": "r50k_base",
+    "code-search-babbage-code-001": "r50k_base",
+    "code-search-ada-code-001": "r50k_base",
+    # open source
+    "gpt2": "gpt2",
+    "gpt-2": "gpt2",
+}
+
+# Beginnings of model names, for dated versions ("gpt-4o-2024-08-06") and fine-tuned
+# models. The first match counts, so longer ones stand before shorter ones.
+MODEL_PREFIX_TO_ENCODING = {
+    "o1-": "o200k_base",
+    "o3-": "o200k_base",
+    "o4-mini-": "o200k_base",
+    "gpt-5": "o200k_base",
+    "gpt-4.5-": "o200k_base",
+    "gpt-4.1-": "o200k_base",
+    "chatgpt-4o-": "o200k_base",
+    "gpt-4o-": "o200k_base",
+    "gpt-4-": "cl100k_base",
+    "gpt-3.5-turbo-": "cl100k_base",
+    "gpt-35-turbo-": "cl100k_base",
+    "ft:gpt-4o": "o200k_base",
+    "ft:gpt-4": "cl100k_base",
+    "ft:gpt-3.5-turbo": "cl100k_base",
+    "ft:davinci-002": "cl100k_base",
+    "ft:babbage-002": "cl100k_base",
 }
 
 # All valid encoding names
@@ -311,22 +357,24 @@ def convert_tiktoken_encoding(encoding_name):
 
 
 def resolve_encoding_name(name):
-    """Resolve a model name or encoding name to an encoding name.
-
-    Returns the encoding name, or None if not recognized.
+    """The encoding of an OpenAI model ("gpt-4o", "gpt-4o-2024-08-06"), or the name
+    itself if it is an encoding. None if it is neither.
     """
     if name in ENCODING_NAMES:
         return name
-    return MODEL_TO_ENCODING.get(name)
+    if name in MODEL_TO_ENCODING:
+        return MODEL_TO_ENCODING[name]
+    for prefix, encoding_name in MODEL_PREFIX_TO_ENCODING.items():
+        if name.startswith(prefix):
+            return encoding_name
+    return None
 
 
 def get_cached_tokenizer_path(name, cache_dir=None):
     """Get path to cached tokenizer.json, downloading and converting if needed.
 
-    ``name`` may be an encoding name (e.g. "cl100k_base") OR an OpenAI model name
-    (e.g. "gpt-4o", "gpt-3.5-turbo"), which is resolved to its encoding via
-    ``MODEL_TO_ENCODING`` — otherwise ``Tokenizer.from_tiktoken("gpt-4o")`` would
-    fail even though the mapping exists.
+    ``name`` is an encoding ("cl100k_base") or an OpenAI model ("gpt-4o"), see
+    ``resolve_encoding_name``.
 
     Downloads from OpenAI's public CDN on first use and caches the result.
     No tiktoken installation required.
@@ -335,6 +383,11 @@ def get_cached_tokenizer_path(name, cache_dir=None):
     """
     encoding_name = resolve_encoding_name(name)
     if encoding_name is None:
+        if name.startswith("gpt-oss-") or name == "o200k_harmony":
+            raise ValueError(
+                f"{name!r} is not one of OpenAI's published encodings; load its tokenizer "
+                f'with from_pretrained("openai/gpt-oss-20b")'
+            )
         raise ValueError(
             f"Unknown tiktoken encoding or model name: {name!r} "
             f"(valid encodings: {', '.join(sorted(ENCODING_NAMES))})"
