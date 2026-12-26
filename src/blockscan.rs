@@ -57,6 +57,14 @@ fn is_ws(c: u8) -> bool {
     c == b' ' || (0x09..=0x0d).contains(&c)
 }
 
+/// Could a character starting with byte `c` be non-ASCII whitespace? The
+/// lead bytes of U+0085, U+00A0, U+1680, U+2000..U+205F and U+3000 are C2,
+/// E1, E2 and E3; any other non-ASCII byte starts (or continues) a non-space.
+#[inline(always)]
+fn may_start_unicode_ws(c: u8) -> bool {
+    matches!(c, 0xC2 | 0xE1 | 0xE2 | 0xE3)
+}
+
 /// Reference classification (also used for the tail block on non-SIMD targets).
 /// Bytes at or past `b.len()` get no class bits.
 #[allow(dead_code)]
@@ -160,6 +168,12 @@ trait Simd: Copy {
     /// Extract set-bit positions of `trusted` (adding `base`) into `out[k..]`,
     /// returning the updated `k`.
     unsafe fn extract_ends(trusted: u64, base: usize, op: *mut u32, k: usize) -> usize;
+
+    /// Bit i set iff byte i of `v` equals `c`.
+    unsafe fn eq_m(v: Self::Vec64, c: u8) -> u64;
+
+    /// Bit i set iff byte i of `v` is in `lo..=hi` (unsigned, `hi - lo < 128`).
+    unsafe fn range_m(v: Self::Vec64, lo: u8, hi: u8) -> u64;
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -340,6 +354,20 @@ impl Simd for Neon {
         m.na = 0;
         ((e2_ok << 1) | (e2_ok << 2), e2_span, true)
     }
+
+    #[inline(always)]
+    unsafe fn eq_m(v: Self::Vec64, c: u8) -> u64 {
+        use std::arch::aarch64::*;
+        let k = vdupq_n_u8(c);
+        Self::tomask([v.0, v.1, v.2, v.3].map(|x| vceqq_u8(x, k)))
+    }
+
+    #[inline(always)]
+    unsafe fn range_m(v: Self::Vec64, lo: u8, hi: u8) -> u64 {
+        use std::arch::aarch64::*;
+        let (kl, kw) = (vdupq_n_u8(lo), vdupq_n_u8(hi - lo));
+        Self::tomask([v.0, v.1, v.2, v.3].map(|x| vcleq_u8(vsubq_u8(x, kl), kw)))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -429,6 +457,23 @@ impl Simd for Sse2 {
     #[inline(always)]
     unsafe fn extract_ends(trusted: u64, base: usize, op: *mut u32, k: usize) -> usize {
         extract_ends_pos32(trusted, base, op, k)
+    }
+
+    #[inline(always)]
+    unsafe fn eq_m(x: Self::Vec64, c: u8) -> u64 {
+        use std::arch::x86_64::*;
+        let k = _mm_set1_epi8(c as i8);
+        let m = x.map(|v| _mm_movemask_epi8(_mm_cmpeq_epi8(v, k)) as u16 as u64);
+        m[0] | (m[1] << 16) | (m[2] << 32) | (m[3] << 48)
+    }
+
+    #[inline(always)]
+    unsafe fn range_m(x: Self::Vec64, lo: u8, hi: u8) -> u64 {
+        use std::arch::x86_64::*;
+        let off = _mm_set1_epi8(0x80u8.wrapping_sub(lo) as i8);
+        let lim = _mm_set1_epi8(0x80u8.wrapping_add(hi - lo + 1) as i8);
+        let m = x.map(|v| _mm_movemask_epi8(_mm_cmplt_epi8(_mm_add_epi8(v, off), lim)) as u16 as u64);
+        m[0] | (m[1] << 16) | (m[2] << 32) | (m[3] << 48)
     }
 }
 
@@ -527,12 +572,18 @@ impl Simd for Avx2 {
         let e2 = tomask(_mm256_cmpeq_epi8(x0, k(0xE2)), _mm256_cmpeq_epi8(x1, k(0xE2))) & (valid >> 2);
         let b80 = tomask(_mm256_cmpeq_epi8(x0, k(0x80)), _mm256_cmpeq_epi8(x1, k(0x80)));
         // Signed i8: 0x90..=0xA7 is -112..=-89; 0xB0..=0xBE is -80..=-66.
-        let r_e2 = |v: __m256i| {
-            let r1 = _mm256_and_si256(_mm256_cmpgt_epi8(v, k(0x8F)), _mm256_cmpgt_epi8(k(0xA8), v));
-            let r2 = _mm256_and_si256(_mm256_cmpgt_epi8(v, k(0xAF)), _mm256_cmpgt_epi8(k(0xBF), v));
-            _mm256_or_si256(r1, r2)
-        };
-        let d_ok = tomask(r_e2(x0), r_e2(x1));
+        // Written out (not as a closure): LLVM outlined the closure into a
+        // function without AVX2 enabled, turning all 11 intrinsics into calls.
+        let (k8f, ka8, kaf, kbf) = (k(0x8F), k(0xA8), k(0xAF), k(0xBF));
+        let d0 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_cmpgt_epi8(x0, k8f), _mm256_cmpgt_epi8(ka8, x0)),
+            _mm256_and_si256(_mm256_cmpgt_epi8(x0, kaf), _mm256_cmpgt_epi8(kbf, x0)),
+        );
+        let d1 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_cmpgt_epi8(x1, k8f), _mm256_cmpgt_epi8(ka8, x1)),
+            _mm256_and_si256(_mm256_cmpgt_epi8(x1, kaf), _mm256_cmpgt_epi8(kbf, x1)),
+        );
+        let d_ok = tomask(d0, d1);
         let e2_ok = e2 & (b80 >> 1) & (d_ok >> 2);
         let e2_span = e2_ok | (e2_ok << 1) | (e2_ok << 2);
         if (c3_pair & e2_span) != 0 || m.na != (c3_pair | e2_span) || (c3 & (c3 << 1)) != 0 {
@@ -565,6 +616,23 @@ impl Simd for Avx2 {
     #[inline(always)]
     unsafe fn extract_ends(trusted: u64, base: usize, op: *mut u32, k: usize) -> usize {
         extract_ends_pos32(trusted, base, op, k)
+    }
+
+    #[inline(always)]
+    unsafe fn eq_m((x0, x1): Self::Vec64, c: u8) -> u64 {
+        use std::arch::x86_64::*;
+        let k = _mm256_set1_epi8(c as i8);
+        (_mm256_movemask_epi8(_mm256_cmpeq_epi8(x0, k)) as u32 as u64)
+            | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(x1, k)) as u32 as u64) << 32)
+    }
+
+    #[inline(always)]
+    unsafe fn range_m((x0, x1): Self::Vec64, lo: u8, hi: u8) -> u64 {
+        use std::arch::x86_64::*;
+        let off = _mm256_set1_epi8(0x80u8.wrapping_sub(lo) as i8);
+        let lim = _mm256_set1_epi8(0x80u8.wrapping_add(hi - lo + 1) as i8);
+        (_mm256_movemask_epi8(_mm256_cmpgt_epi8(lim, _mm256_add_epi8(x0, off))) as u32 as u64)
+            | ((_mm256_movemask_epi8(_mm256_cmpgt_epi8(lim, _mm256_add_epi8(x1, off))) as u32 as u64) << 32)
     }
 }
 
@@ -684,6 +752,18 @@ impl Simd for Avx512 {
         _mm512_storeu_si512(op.add(k) as *mut _, _mm512_maskz_compress_epi32(m3, v3));
         k + m3.count_ones() as usize
     }
+
+    #[inline(always)]
+    unsafe fn eq_m(v: Self::Vec64, c: u8) -> u64 {
+        use std::arch::x86_64::*;
+        _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(c as i8))
+    }
+
+    #[inline(always)]
+    unsafe fn range_m(v: Self::Vec64, lo: u8, hi: u8) -> u64 {
+        use std::arch::x86_64::*;
+        _mm512_cmple_epu8_mask(_mm512_sub_epi8(v, _mm512_set1_epi8(lo as i8)), _mm512_set1_epi8((hi - lo) as i8))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -754,6 +834,16 @@ impl Simd for Avx512Vbmi2 {
         }
         k + cnt
     }
+
+    #[inline(always)]
+    unsafe fn eq_m(v: Self::Vec64, c: u8) -> u64 {
+        Avx512::eq_m(v, c)
+    }
+
+    #[inline(always)]
+    unsafe fn range_m(v: Self::Vec64, lo: u8, hi: u8) -> u64 {
+        Avx512::range_m(v, lo, hi)
+    }
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -789,6 +879,16 @@ impl Simd for Scalar {
     #[inline(always)]
     unsafe fn extract_ends(trusted: u64, base: usize, op: *mut u32, k: usize) -> usize {
         extract_ends_pos32(trusted, base, op, k)
+    }
+
+    #[inline(always)]
+    unsafe fn eq_m(v: Self::Vec64, c: u8) -> u64 {
+        v.iter().enumerate().fold(0u64, |m, (i, &x)| m | (((x == c) as u64) << i))
+    }
+
+    #[inline(always)]
+    unsafe fn range_m(v: Self::Vec64, lo: u8, hi: u8) -> u64 {
+        v.iter().enumerate().fold(0u64, |m, (i, &x)| m | (((lo..=hi).contains(&x) as u64) << i))
     }
 }
 
@@ -910,11 +1010,27 @@ const F_FORCED0: u32 = 1 << 14;
 /// Set iff any slow-path carry is live (`na`, `na4`, `bad_in`, `contr_mask`,
 /// `forced & !1`, `suppress`). When clear, `SlowCarry` is never touched.
 const F_SLOW: u32 = 1 << 15;
+/// CamelCase: the block's last byte belongs to a caseless letter (flag bit 19).
+const CL_LAST_BIT: u32 = 19;
 const BAD3_SHIFT: u32 = 16; // bits 16..=18: BAD flags of base-3..base-1 (bit 18 = base-1)
 const NA4_SHIFT: u32 = 20;  // bits 20..=23: bit k-1 = byte base-k is non-ASCII, k = 1..4
 /// bits 24..=25: digits already in the open digit group at the block end
 /// (1..=3; 0 = unknown), set only by the k = 3 fast paths.
 const DPH_SHIFT: u32 = 24;
+/// bits 26..=27: bytes (1..=3) at the start of the next block that continue
+/// a multi-byte character straddling this block's end (0 = none). Set only
+/// by `resolve_ext`, which validated that whole character, and bits 28..=30
+/// give its class for those bytes.
+const LC_SHIFT: u32 = 26;
+const LC_MASK: u32 = 3 << LC_SHIFT;
+const F_LC_L: u32 = 1 << 28; // letter
+const F_LC_UP: u32 = 1 << 29; // uppercase letter (CamelCase)
+const F_LC_CL: u32 = 1 << 30; // caseless letter (CamelCase)
+
+#[inline(always)]
+fn lc_count(flags: u32) -> usize {
+    ((flags & LC_MASK) >> LC_SHIFT) as usize
+}
 
 /// Digit-group phase carried to the next block: when the block ends in a
 /// digit run whose last group start is known and clean, the number of digits
@@ -1046,6 +1162,340 @@ fn resolve_na<const CONT: bool>(b: &[u8], base: usize, m: &mut Classes) -> u64 {
     m.up |= upper;
     m.na &= !(ul | up);
     cont
+}
+
+/// What `resolve_ext` adds to a block's classes besides `m.l` / `m.up`.
+#[derive(Clone, Copy, Default)]
+struct Ext {
+    /// Continuation bytes of multi-byte characters (including `lc`).
+    cont: u64,
+    /// Caseless letters (CamelCase only): letters that are neither upper- nor
+    /// lowercase (Han, Arabic, ...). They continue the case phase of a run.
+    cl: u64,
+    /// Leading bytes continuing the previous block's last character.
+    lc: u64,
+    /// `LC_*` flags for the next block.
+    out: u32,
+    /// Combining marks (CamelCase only), also in `cl`: inside a letter run a
+    /// mark is a caseless letter, but right after a symbol it may join that
+    /// symbol's run instead (`[^\s\p{L}\p{N}]` holds marks), so such marks
+    /// are left to the serial scan (`camel_fast`).
+    mk: u64,
+}
+
+/// How `resolve_ext` treats a combining mark: in CamelCase a caseless letter
+/// (`CL_MK`, see `Ext::mk`); `[\p{L}\p{M}]+` runs are not modelled by the
+/// fast rules, so there a mark sends the block to the slow path; in the other
+/// grammars a mark is an ordinary symbol (`[^\s\p{L}\p{N}]`).
+const G_CAMEL: u8 = 0;
+const G_MARK_SYM: u8 = 1;
+const G_MARK_RUN: u8 = 2;
+
+const CL_L: u8 = 1;
+const CL_UP: u8 = 2;
+const CL_CL: u8 = 4;
+/// a combining mark (with `CL_L | CL_CL`, CamelCase only)
+const CL_MK: u8 = 8;
+
+/// Strict UTF-8 decode of the character starting at `b[p]`: None if it is
+/// malformed, overlong, a surrogate, or cut off by the end of `b`.
+#[inline(always)]
+fn decode_strict(b: &[u8], p: usize) -> Option<(u32, usize)> {
+    let cb = |i: usize| -> Option<u32> {
+        let x = *b.get(i)?;
+        if x & 0xC0 == 0x80 { Some((x & 0x3F) as u32) } else { None }
+    };
+    let c0 = b[p] as u32;
+    match c0 {
+        0xC2..=0xDF => Some((((c0 & 0x1F) << 6) | cb(p + 1)?, 2)),
+        0xE0..=0xEF => {
+            let cp = ((c0 & 0x0F) << 12) | (cb(p + 1)? << 6) | cb(p + 2)?;
+            if cp < 0x800 || (0xD800..=0xDFFF).contains(&cp) { None } else { Some((cp, 3)) }
+        }
+        0xF0..=0xF4 => {
+            let cp = ((c0 & 0x07) << 18) | (cb(p + 1)? << 12) | (cb(p + 2)? << 6) | cb(p + 3)?;
+            if (0x10000..=0x10FFFF).contains(&cp) { Some((cp, 4)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Fast-rule class of a non-ASCII character (`CL_*` bits; 0 = symbol), or
+/// None for classes the fast rules do not model: numbers (digit groups count
+/// characters), whitespace (run rules), and marks where they are not symbols.
+/// Taken from the same `unicode` functions the serial scan uses.
+#[inline(always)]
+fn ext_class(cp: u32, g: u8) -> Option<u8> {
+    if g == G_CAMEL {
+        match crate::unicode::classify_fine(cp) {
+            b'U' => Some(CL_L | CL_UP),
+            b'l' => Some(CL_L),
+            b'L' => Some(CL_L | CL_CL),
+            b'm' => Some(CL_L | CL_CL | CL_MK),
+            b'O' => Some(0),
+            _ => None,
+        }
+    } else {
+        match crate::unicode::classify(cp) {
+            b'L' => Some(CL_L),
+            b'O' if g == G_MARK_SYM || !crate::unicode::is_mark(cp) => Some(0),
+            _ => None,
+        }
+    }
+}
+
+/// Characters resolved so far by `resolve_block` (bit masks over the block).
+#[derive(Clone, Copy, Default)]
+struct Acc {
+    l: u64,
+    up: u64,
+    cl: u64,
+    mk: u64,
+    cont: u64,
+    span: u64,
+    out: u32,
+}
+
+impl Acc {
+    /// Add the `len`-byte characters whose lead bytes are `lead`, all of
+    /// class `cls` (a constant at every call site).
+    #[inline(always)]
+    fn add(&mut self, lead: u64, len: u32, cls: u8) {
+        let cont = if len == 2 { lead << 1 } else { (lead << 1) | (lead << 2) };
+        let span = lead | cont;
+        self.span |= span;
+        self.cont |= cont;
+        if cls & CL_L != 0 {
+            self.l |= span;
+            if cls & CL_UP != 0 {
+                self.up |= span;
+            }
+            if cls & CL_CL != 0 {
+                self.cl |= span;
+            }
+            if cls & CL_MK != 0 {
+                self.mk |= span;
+            }
+        }
+        // bytes past the block end: 1 for a 2-byte lead at 63 or a 3-byte
+        // lead at 62, 2 for a 3-byte lead at 63 (one character at most)
+        let cnt = if len == 2 { (lead >> 63) as u32 } else { (((lead >> 62) & 1) | ((lead >> 63) << 1)) as u32 };
+        if cnt != 0 {
+            self.out = (cnt << LC_SHIFT) | (((cls & 7) as u32) << 28);
+        }
+    }
+}
+
+#[inline(always)]
+fn upto(n: usize) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+/// SIMD pass of the extended resolver: the bulk of Cyrillic, Arabic and CJK
+/// text in a few byte compares. `todo` = non-ASCII bytes to resolve; returns
+/// those left for `resolve_ext_scalar`. Only ranges whose every code point
+/// has one class under all grammars are taken here (verified against the
+/// serial path for every code point by `block_scan_every_char_every_alignment`):
+/// * U+0400..U+045F `D0 xx`, `D1 80..9F`: letters; uppercase iff `D0 80..AF`
+///   (CamelCase only needs the case; elsewhere all of U+0400..U+047F).
+/// * U+0620..U+063F, U+0640..U+064A, U+066E..U+066F, U+0671..U+06BF:
+///   caseless letters; U+0600..U+060F, U+061B..U+061F, U+066A..U+066D:
+///   symbols; U+0610..U+061A, U+064B..U+065F, U+0670: combining marks
+///   (CamelCase: caseless letters with `CL_MK`; symbols where marks are).
+/// * U+3400..U+3FFF, U+4000..U+9FFF except U+4DC0..U+4DFF: caseless letters
+///   (U+4DC0..U+4DFF, `E4 B7 xx`, are symbols); kana U+3041..U+3096,
+///   U+309D..U+309F, U+30A1..U+30FA, U+30FC..U+30FF and U+3005..U+3006: caseless
+///   letters; U+3099..U+309A: combining marks (as for Arabic above);
+///   U+309B..U+309C, U+30A0, U+30FB: symbols.
+/// * U+200B..U+2027, U+202A..U+202E, U+2030..U+203F, U+3001..U+3003,
+///   U+3008..U+3011, U+FF01..U+FF0F, U+FF1A..U+FF20: symbols.
+/// Characters must end inside the document (`doc_len`); bytes after it in
+/// `avail` (or zero padding past `avail`) are only loaded, never accepted.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ext_simd<S: Simd>(v0: S::Vec64, avail: &[u8], doc_len: usize, base: usize, todo: u64, g: u8, acc: &mut Acc) -> u64 {
+    let camel = g == G_CAMEL;
+    let leads = todo & !S::range_m(v0, 0x80, 0xBF);
+    if leads == 0 {
+        return todo;
+    }
+    let p = avail.as_ptr().add(base);
+    let rem = avail.len() - base;
+    let dl = doc_len - base;
+    let v1 = if rem > 64 { S::load64(p.add(1)) } else { S::load_tail(p.add(1), rem - 1) };
+    let c1 = S::range_m(v1, 0x80, 0xBF);
+    let l2 = leads & c1 & upto(dl - 1);
+    // One pass per script group present (no per-lead loop).
+    let in1 = leads & (S::eq_m(v0, 0xD0) | S::eq_m(v0, 0xD1));
+    let in2 = leads & S::range_m(v0, 0xD8, 0xDA);
+    let in4 = leads & (S::range_m(v0, 0xE3, 0xE9) | S::eq_m(v0, 0xEF));
+    if in1 != 0 {
+        let d0 = S::eq_m(v0, 0xD0) & l2;
+        let d1 = S::eq_m(v0, 0xD1) & l2;
+        if camel {
+            let up = d0 & S::range_m(v1, 0x80, 0xAF);
+            acc.add(up, 2, CL_L | CL_UP);
+            acc.add((d0 & !up) | (d1 & S::range_m(v1, 0x80, 0x9F)), 2, CL_L);
+        } else {
+            acc.add(d0 | d1, 2, CL_L);
+        }
+    }
+    if in2 != 0 {
+        let d8 = S::eq_m(v0, 0xD8) & l2;
+        let d9 = S::eq_m(v0, 0xD9) & l2;
+        let da = S::eq_m(v0, 0xDA) & l2;
+        let lo = (d8 & S::range_m(v1, 0xA0, 0xBF)) | (d9 & (S::range_m(v1, 0x80, 0x8A) | S::range_m(v1, 0xAE, 0xAF) | S::range_m(v1, 0xB1, 0xBF)));
+        acc.add(lo | da, 2, CL_L | CL_CL);
+        let sym = (d8 & (S::range_m(v1, 0x80, 0x8F) | S::range_m(v1, 0x9B, 0x9F))) | (d9 & S::range_m(v1, 0xAA, 0xAD));
+        acc.add(sym, 2, 0);
+        if g != G_MARK_RUN {
+            let mk = (d8 & S::range_m(v1, 0x90, 0x9A)) | (d9 & (S::range_m(v1, 0x8B, 0x9F) | S::eq_m(v1, 0xB0)));
+            acc.add(mk, 2, if camel { CL_L | CL_CL | CL_MK } else { 0 });
+        }
+    }
+    if in4 != 0 && dl >= 3 {
+        let v2 = if rem > 65 { S::load64(p.add(2)) } else { S::load_tail(p.add(2), rem - 2) };
+        let l3 = leads & c1 & S::range_m(v2, 0x80, 0xBF) & upto(dl - 2);
+        let han = l3 & S::range_m(v0, 0xE4, 0xE9);
+        if han != 0 {
+            let hex = han & S::eq_m(v0, 0xE4) & S::eq_m(v1, 0xB7);
+            acc.add(han & !hex, 3, CL_L | CL_CL);
+            acc.add(hex, 3, 0);
+        }
+        let e3 = l3 & S::eq_m(v0, 0xE3);
+        if e3 != 0 {
+            let (x80, x81, x82, x83) = (S::eq_m(v1, 0x80), S::eq_m(v1, 0x81), S::eq_m(v1, 0x82), S::eq_m(v1, 0x83));
+            // letters (Lo/Lm): U+3005..U+3006, U+3041..U+3096, U+309D..U+309F,
+            // U+30A1..U+30FA, U+30FC..U+30FF, U+3400..U+3FFF
+            let lt = (x80 & S::range_m(v2, 0x85, 0x86))
+                | (x81 & S::range_m(v2, 0x81, 0xBF))
+                | (x82 & (S::range_m(v2, 0x80, 0x96) | S::range_m(v2, 0x9D, 0x9F) | S::range_m(v2, 0xA1, 0xBF)))
+                | (x83 & (S::range_m(v2, 0x80, 0xBA) | S::range_m(v2, 0xBC, 0xBF)))
+                | S::range_m(v1, 0x90, 0xBF);
+            acc.add(e3 & lt, 3, CL_L | CL_CL);
+            // symbols: U+3001..U+3003, U+3008..U+3011, U+309B..U+309C, U+30A0, U+30FB
+            let sym = (x80 & (S::range_m(v2, 0x81, 0x83) | S::range_m(v2, 0x88, 0x91)))
+                | (x82 & (S::range_m(v2, 0x9B, 0x9C) | S::eq_m(v2, 0xA0)))
+                | (x83 & S::eq_m(v2, 0xBB));
+            acc.add(e3 & sym, 3, 0);
+            if g != G_MARK_RUN {
+                // combining marks U+3099..U+309A
+                acc.add(e3 & x82 & S::range_m(v2, 0x99, 0x9A), 3, if camel { CL_L | CL_CL | CL_MK } else { 0 });
+            }
+        }
+        let rest = l3 & !han & !e3;
+        if rest.count_ones() >= 3 {
+            let x80 = S::eq_m(v1, 0x80);
+            let e2 = S::eq_m(v0, 0xE2) & x80 & (S::range_m(v2, 0x8B, 0xA7) | S::range_m(v2, 0xAA, 0xAE) | S::range_m(v2, 0xB0, 0xBF));
+            let fw = S::eq_m(v0, 0xEF) & S::eq_m(v1, 0xBC) & (S::range_m(v2, 0x81, 0x8F) | S::range_m(v2, 0x9A, 0xA0));
+            acc.add(rest & (e2 | fw), 3, 0);
+        }
+    }
+    todo & !acc.span
+}
+
+/// Scalar remainder of the extended resolver: each character in `todo` must
+/// be valid UTF-8 of a modelled class (see `ext_class`).
+#[inline(never)]
+fn resolve_ext_scalar(b: &[u8], base: usize, mut todo: u64, g: u8, acc: &mut Acc) -> bool {
+    while todo != 0 {
+        let i = todo.trailing_zeros() as usize;
+        let Some((cp, len)) = decode_strict(b, base + i) else { return false };
+        let Some(cls) = ext_class(cp, g) else { return false };
+        let span = ((1u64 << len) - 1) << i; // bits past the block end drop off
+        todo &= !span;
+        acc.span |= span;
+        acc.cont |= span & !(1u64 << i);
+        if cls & CL_L != 0 {
+            acc.l |= span;
+            if cls & CL_UP != 0 {
+                acc.up |= span;
+            }
+            if cls & CL_CL != 0 {
+                acc.cl |= span;
+            }
+            if cls & CL_MK != 0 {
+                acc.mk |= span;
+            }
+        }
+        if i + len > 64 {
+            acc.out = (((i + len - 64) as u32) << LC_SHIFT) | (((cls & 7) as u32) << 28);
+        }
+    }
+    true
+}
+
+/// `seed` plus the rest of every multi-byte character it touches: each `seed`
+/// bit spreads over the continuation bytes (`cont`) that follow it, and
+/// `lc_seed` (the block's leading continuation bytes, or 0) is included.
+/// Segmented smear: within one run of `cont` everything from the first seeded
+/// byte on is set (`(cont + s) ^ cont` clears from there to the run end).
+#[inline(always)]
+fn smear_cont(seed: u64, cont: u64, lc_seed: u64) -> u64 {
+    let s = ((seed << 1) & cont) | (lc_seed & 1);
+    seed | s | ((cont.wrapping_add(s) ^ cont) & cont)
+}
+
+/// All-ones iff carried flag `bit` (the previous block's last byte) is set.
+#[inline(always)]
+fn lc_seed_mask(flags: u32, bit: u32) -> u64 {
+    (((flags >> bit) & 1) as u64).wrapping_neg()
+}
+
+/// The leading continuation bytes are BAD when the character they finish
+/// had a BAD byte in the previous block.
+#[inline(always)]
+fn lc_bad(lc: u64, flags: u32) -> u64 {
+    if (flags >> BAD3_SHIFT) & 7 != 0 { lc } else { 0 }
+}
+
+/// Resolve a block's non-ASCII bytes (`m.na`, non-empty) for the fast rules:
+/// the SIMD Latin-1 resolver when the block can be pure Latin-1, else the
+/// extended resolver (`ext_simd`, then `resolve_ext_scalar`). Every character
+/// must be valid UTF-8 of a modelled class; its bytes get its class (`m.l` /
+/// `m.up` / `x.cl`, or none = symbol) and its continuation bytes go to
+/// `x.cont`. A character may straddle the block end (`avail` must extend past
+/// it); its class and remaining length go to `x.out`, and the next block's
+/// leading bytes (`x.lc`) get that class. On success the block's bytes (and
+/// the straddling character) are valid UTF-8 and `m.na` is cleared; on
+/// failure (the block needs the slow path) `m` is untouched.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_block<S: Simd>(v: S::Vec64, avail: &[u8], doc_len: usize, base: usize, valid: u64, flags: u32, g: u8, m: &mut Classes, x: &mut Ext) -> bool {
+    let cnt_in = lc_count(flags);
+    if cnt_in == 0 {
+        let first = *avail.get_unchecked(base + m.na.trailing_zeros() as usize);
+        if first == 0xC3 || first == 0xE2 {
+            let (c, _, ok) = S::resolve_latin1_vec(v, valid, m);
+            if ok {
+                x.cont = c;
+                return true;
+            }
+        }
+    }
+    let lc = (1u64 << cnt_in) - 1;
+    if lc & !m.na != 0 {
+        return false;
+    }
+    let mut acc = Acc::default();
+    if flags & F_LC_L != 0 {
+        acc.l = lc;
+        if flags & F_LC_UP != 0 {
+            acc.up = lc;
+        }
+        if flags & F_LC_CL != 0 {
+            acc.cl = lc;
+        }
+    }
+    let rest = ext_simd::<S>(v, avail, doc_len, base, m.na & !lc, g, &mut acc);
+    if rest != 0 && !resolve_ext_scalar(&avail[..doc_len], base, rest, g, &mut acc) {
+        return false;
+    }
+    m.l |= acc.l;
+    m.up |= acc.up;
+    m.na = 0;
+    *x = Ext { cont: acc.cont | lc, cl: acc.cl, lc, out: acc.out, mk: acc.mk };
+    true
 }
 
 #[inline(always)]
@@ -1234,7 +1684,7 @@ fn ws_starts_nl_fast<const FULL: bool>(
 ) -> (u64, u64, u64, u64, bool) {
     let (next_ws, next_na) = if FULL {
         let next = unsafe { *b.get_unchecked(base + 64) };
-        (is_ws(next), next >= 0x80)
+        (is_ws(next), may_start_unicode_ws(next))
     } else {
         (false, false)
     };
@@ -1300,22 +1750,18 @@ fn generic_fast<const FULL: bool, const K: u32, const NO_NL: bool>(
     flags: u32,
     m: Classes,
     valid: u64,
-    cont: u64,
+    x: Ext,
 ) -> Option<(u64, u64, u32)> {
+    let cont = x.cont;
     let o = if FULL { !(m.l | m.d | m.ws) } else { !(m.l | m.d | m.ws) & valid };
     let o_before = p1f(o, flags, 0);
     let ostart = o & !o_before & !p1f(m.sp, flags, 1);
-    let ostart_c = if cont != 0 {
-        let a = ostart | ((ostart << 1) & cont);
-        a | ((a << 1) & cont)
-    } else {
-        ostart
-    };
+    let ostart_c = if cont != 0 { smear_cont(ostart, cont, x.lc & lc_seed_mask(flags, 8)) } else { ostart };
     let lstart = m.l & (p1f(m.d, flags, 2) | p1f(m.nl, flags, 3) | (o_before & !p1f(ostart_c, flags, 8)));
     let (dstart, dbad) = digit_starts_ascii::<K>(m.d, fbit(flags, F_D), max_digits, (flags >> DPH_SHIFT) & 3);
     let (wsstart, wsbad, _, cont_ws, next_na) = ws_starts_nl_fast::<FULL>(b, base, valid, m.ws, m.nl, if NO_NL { 0 } else { o_before }, fbit(flags, F_WS));
     let mut starts = ostart | lstart | dstart | wsstart | (((flags >> 14) & 1) as u64);
-    let mut bad = cont_ws | (m.ws & ((next_na as u64) << 63)) | dbad | wsbad;
+    let mut bad = cont_ws | (m.ws & ((next_na as u64) << 63)) | dbad | wsbad | lc_bad(x.lc, flags);
     let mut qc = m.q & ostart;
     while qc != 0 {
         let i = qc.trailing_zeros() as usize;
@@ -1333,10 +1779,9 @@ fn generic_fast<const FULL: bool, const K: u32, const NO_NL: bool>(
         }
     }
     if cont != 0 {
-        let bad_c = bad | ((bad << 1) & cont);
-        let bad_c = bad_c | ((bad_c << 1) & cont);
+        let bad_c = smear_cont(bad, cont, 0);
         bad |= m.l & o_before & p1f(bad_c, flags, 18);
-        bad |= ((bad << 1) & cont) | ((bad << 2) & cont & (cont << 1));
+        bad = smear_cont(bad, cont, 0);
     } else {
         bad |= m.l & o_before & p1f(bad, flags, 18);
     }
@@ -1351,7 +1796,8 @@ fn generic_fast<const FULL: bool, const K: u32, const NO_NL: bool>(
         | top_bit(m.ws, 4)
         | top_bit(ostart_c, 8)
         | (((bad >> 61) as u32) << BAD3_SHIFT)
-        | digit_phase_out(m.d, starts, bad, if K == u32::MAX { max_digits } else { K });
+        | digit_phase_out(m.d, starts, bad, if K == u32::MAX { max_digits } else { K })
+        | x.out;
     Some((starts, bad, out_flags))
 }
 
@@ -1415,21 +1861,17 @@ fn generic_slow<const NO_NL: bool>(b: &[u8], base: usize, max_digits: u32, flags
 }
 
 #[inline(always)]
-unsafe fn generic_block<S: Simd, const K: u32, const NO_NL: bool>(avail: &[u8], doc_len: usize, base: usize, max_digits: u32, flags: u32, slow: &mut SlowCarry) -> (u64, u64, u32, bool) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn generic_block<S: Simd, const K: u32, const NO_NL: bool>(avail: &[u8], doc_len: usize, base: usize, max_digits: u32, marks: bool, flags: u32, slow: &mut SlowCarry) -> (u64, u64, u32, bool) {
     let doc = &avail[..doc_len];
+    let g = if marks { G_MARK_RUN } else { G_MARK_SYM };
     if base + 64 < doc_len {
-        let v = S::load64(avail.as_ptr().add(base));
         if (flags & F_SLOW) == 0 {
+            let v = S::load64(avail.as_ptr().add(base));
             let mut m = S::classify_vec(v);
-            let mut cont = 0u64;
-            let mut ok = true;
-            if m.na != 0 {
-                let (c, _punct, utf8_ok) = S::resolve_latin1_vec(v, u64::MAX, &mut m);
-                ok = utf8_ok && m.na == 0;
-                cont = c;
-            }
-            if ok {
-                if let Some((s, bad, nf)) = generic_fast::<true, K, NO_NL>(doc, base, max_digits, flags, m, u64::MAX, cont) {
+            let mut x = Ext::default();
+            if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, u64::MAX, flags, g, &mut m, &mut x) {
+                if let Some((s, bad, nf)) = generic_fast::<true, K, NO_NL>(doc, base, max_digits, flags, m, u64::MAX, x) {
                     return (s, bad, nf, true);
                 }
             }
@@ -1439,15 +1881,9 @@ unsafe fn generic_block<S: Simd, const K: u32, const NO_NL: bool>(avail: &[u8], 
     }
     if (flags & F_SLOW) == 0 {
         let (v, mut m, valid) = load_and_classify_tail::<S>(avail, doc_len, base);
-        let mut cont = 0u64;
-        let mut ok = true;
-        if m.na != 0 {
-            let (c, _punct, utf8_ok) = S::resolve_latin1_vec(v, valid, &mut m);
-            ok = utf8_ok && m.na == 0;
-            cont = c;
-        }
-        if ok {
-            if let Some((s, bad, nf)) = generic_fast::<false, K, NO_NL>(doc, base, max_digits, flags, m, valid, cont) {
+        let mut x = Ext::default();
+        if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, valid, flags, g, &mut m, &mut x) {
+            if let Some((s, bad, nf)) = generic_fast::<false, K, NO_NL>(doc, base, max_digits, flags, m, valid, x) {
                 return (s, bad, nf, true);
             }
         }
@@ -1470,22 +1906,30 @@ fn camel_fast<const FULL: bool, const C_MODE: u8, const K: u32>(
     flags: u32,
     m: Classes,
     valid: u64,
-    cont: u64,
+    x: Ext,
 ) -> Option<(u64, u64, u32)> {
+    let cont = x.cont;
     let contr = match C_MODE {
         1 => true,
         0 => false,
         _ => contractions,
     };
     let o = if FULL { !(m.l | m.d | m.ws) } else { !(m.l | m.d | m.ws) & valid };
-    let lw = m.l & !m.up;
+    let lw = m.l & !m.up & !x.cl;
     let o_before = p1f(o, flags, 0);
     let (wsstart, wsbad, abs_nl, cont_ws, next_na) = ws_starts_nl_fast::<FULL>(b, base, valid, m.ws, m.nl, o_before, fbit(flags, F_WS));
     let seed = m.sl & p1(abs_nl, (flags & (F_ABS_NL | F_ABS_SL)) != 0);
     let abs_sl = (m.sl.wrapping_add(seed) ^ m.sl) & m.sl;
     let mut ostart = (o & !o_before & !p1f(m.sp, flags, 1) & !abs_sl) | (o & !m.sl & p1f(abs_sl, flags, 10));
     let (dstart, dbad) = digit_starts_ascii::<K>(m.d, fbit(flags, F_D), max_digits, (flags >> DPH_SHIFT) & 3);
-    let mut bad = cont_ws | (m.ws & ((next_na as u64) << 63)) | dbad | wsbad;
+    let mut bad = cont_ws | (m.ws & ((next_na as u64) << 63)) | dbad | wsbad | lc_bad(x.lc, flags);
+    if x.mk != 0 {
+        // a mark right after a symbol may join the symbol's run (see
+        // `Ext::mk`): the serial scan takes that mark run (from the symbol's
+        // chunk start; a run reaching the block end realigns the next block)
+        let seed = x.mk & !cont & p1f(o, flags, 0);
+        bad |= (x.mk.wrapping_add(seed) ^ x.mk) & x.mk;
+    }
     let ws_unk = m.ws & bad;
     let useed = (m.sl & p1f(ws_unk, flags, 11)) | (m.sl & (((flags >> 12) & 1) as u64));
     let sl_unk = (m.sl.wrapping_add(useed) ^ m.sl) & m.sl;
@@ -1525,20 +1969,47 @@ fn camel_fast<const FULL: bool, const C_MODE: u8, const K: u32>(
         }
     }
     ostart &= !suppress;
-    let ostart_c = if cont != 0 {
-        let a = ostart | ((ostart << 1) & cont);
-        a | ((a << 1) & cont)
+    let ostart_c = if cont != 0 { smear_cont(ostart, cont, x.lc & lc_seed_mask(flags, 8)) } else { ostart };
+    // Lowercase phase: inside a letter run a chunk starts at an uppercase
+    // letter whose nearest preceding cased letter is lowercase; caseless
+    // letters in between keep the phase (`[Upper|Caseless]*[Lower|Caseless]+`).
+    // A contraction suffix ends its chunk, so its letters seed nothing, and a
+    // forced start at byte 0 drops the carried phase. Without caseless
+    // letters this is just `lw` (every position after a suffix is forced).
+    let lower = if x.cl == 0 {
+        lw
     } else {
-        ostart
+        let mm = lw | x.cl;
+        let carried = x.cl & lc_seed_mask(flags, 6) & !(((flags >> 14) & 1) as u64) & 1;
+        let s = (lw & !suppress) | carried;
+        s | ((mm.wrapping_add(s) ^ mm) & mm)
     };
-    let lstart = m.l
-        & (p1f(m.d, flags, 2) | p1f(m.nl, flags, 3) | (o_before & !p1f(ostart_c, flags, 8)) | (m.up & p1f(lw, flags, 6)));
+    let mut lstart = m.l
+        & (p1f(m.d, flags, 2) | p1f(m.nl, flags, 3) | (o_before & !p1f(ostart_c, flags, 8)) | (m.up & p1f(lower, flags, 6)));
+    // Caseless tail: uppercase letters right after a caseless one start a
+    // chunk when they end the letter run (`中文APP ` -> `中文`, `APP`): with no
+    // lowercase letter after them the regex's first alternative backtracks
+    // to end at the caseless letter. An uppercase run reaching the block end
+    // is left to the serial scan.
+    let cand = m.up & !cont & p1f(x.cl, flags, CL_LAST_BIT);
+    if cand != 0 {
+        let mut c = cand;
+        while c != 0 {
+            let p = c.trailing_zeros();
+            c &= c - 1;
+            let q = p + (!m.up >> p).trailing_zeros();
+            if q >= 64 {
+                bad |= 1u64 << p;
+            } else if (m.l >> q) & 1 == 0 {
+                lstart |= 1u64 << p;
+            }
+        }
+    }
     let mut starts = ((ostart | lstart | dstart | wsstart) & !suppress) | (((flags >> 14) & 1) as u64) | forced_in;
     if cont != 0 {
-        let bad_c = bad | ((bad << 1) & cont);
-        let bad_c = bad_c | ((bad_c << 1) & cont);
+        let bad_c = smear_cont(bad, cont, 0);
         bad |= m.l & o_before & p1f(bad_c, flags, 18);
-        bad |= ((bad << 1) & cont) | ((bad << 2) & cont & (cont << 1));
+        bad = smear_cont(bad, cont, 0);
     } else {
         bad |= m.l & o_before & p1f(bad, flags, 18);
     }
@@ -1552,7 +2023,7 @@ fn camel_fast<const FULL: bool, const C_MODE: u8, const K: u32>(
         | top_bit(m.nl, 3)
         | top_bit(m.ws, 4)
         | top_bit(m.l, 5)
-        | top_bit(lw, 6)
+        | top_bit(lower, 6)
         | top_bit(ostart_c, 8)
         | top_bit(abs_nl, 9)
         | top_bit(abs_sl, 10)
@@ -1560,7 +2031,9 @@ fn camel_fast<const FULL: bool, const C_MODE: u8, const K: u32>(
         | top_bit(sl_unk, 12)
         | top_bit(contr_end, 13)
         | (((bad >> 61) as u32) << BAD3_SHIFT)
-        | digit_phase_out(m.d, starts, bad, if K == u32::MAX { max_digits } else { K });
+        | digit_phase_out(m.d, starts, bad, if K == u32::MAX { max_digits } else { K })
+        | top_bit(x.cl, CL_LAST_BIT)
+        | x.out;
     Some((starts, bad, out_flags))
 }
 
@@ -1583,7 +2056,9 @@ fn camel_slow(b: &[u8], base: usize, contractions: bool, max_digits: u32, flags:
     let mut ostart = (o & !p1f(o, flags, 0) & !p1f(m.sp, flags, 1) & !abs_sl) | (o & !m.sl & p1f(abs_sl, flags, 10));
     let (mut suppress, mut forced_in, mut forced, mut sup_next) = (c_suppress, 0u64, 0u64, 0u64);
     let (dstart, dbad) = digit_starts(m, flags, max_digits, false);
-    let mut bad = common_bad(&x, flags) | dbad | wsbad | c_bad_in;
+    // an uppercase letter after the previous block's caseless one: see
+    // `camel_fast` (caseless tail), left to the serial scan here
+    let mut bad = common_bad(&x, flags) | dbad | wsbad | c_bad_in | (m.up & ((flags >> CL_LAST_BIT) & 1) as u64);
     let ws_unk = m.ws & bad;
     let useed = (m.sl & p1f(ws_unk, flags, 11)) | (m.sl & (((flags >> 12) & 1) as u64));
     let sl_unk = (m.sl.wrapping_add(useed) ^ m.sl) & m.sl;
@@ -1675,15 +2150,9 @@ unsafe fn camel_block<S: Simd, const C_MODE: u8, const K: u32>(avail: &[u8], doc
         if (flags & F_SLOW) == 0 {
             let v = S::load64(avail.as_ptr().add(base));
             let mut m = S::classify_vec(v);
-            let mut cont = 0u64;
-            let mut ok = true;
-            if m.na != 0 {
-                let (c, _punct, utf8_ok) = S::resolve_latin1_vec(v, u64::MAX, &mut m);
-                ok = utf8_ok && m.na == 0;
-                cont = c;
-            }
-            if ok {
-                if let Some((s, bad, nf)) = camel_fast::<true, C_MODE, K>(doc, base, contractions, max_digits, flags, m, u64::MAX, cont) {
+            let mut x = Ext::default();
+            if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, u64::MAX, flags, G_CAMEL, &mut m, &mut x) {
+                if let Some((s, bad, nf)) = camel_fast::<true, C_MODE, K>(doc, base, contractions, max_digits, flags, m, u64::MAX, x) {
                     return (s, bad, nf, true);
                 }
             }
@@ -1693,15 +2162,9 @@ unsafe fn camel_block<S: Simd, const C_MODE: u8, const K: u32>(avail: &[u8], doc
     }
     if (flags & F_SLOW) == 0 {
         let (v, mut m, valid) = load_and_classify_tail::<S>(avail, doc_len, base);
-        let mut cont = 0u64;
-        let mut ok = true;
-        if m.na != 0 {
-            let (c, _punct, utf8_ok) = S::resolve_latin1_vec(v, valid, &mut m);
-            ok = utf8_ok && m.na == 0;
-            cont = c;
-        }
-        if ok {
-            if let Some((s, bad, nf)) = camel_fast::<false, C_MODE, K>(doc, base, contractions, max_digits, flags, m, valid, cont) {
+        let mut x = Ext::default();
+        if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, valid, flags, G_CAMEL, &mut m, &mut x) {
+            if let Some((s, bad, nf)) = camel_fast::<false, C_MODE, K>(doc, base, contractions, max_digits, flags, m, valid, x) {
                 return (s, bad, nf, true);
             }
         }
@@ -1722,6 +2185,7 @@ fn word_fast<const FULL: bool, const I_MODE: u8>(
     flags: u32,
     m: Classes,
     valid: u64,
+    x_out: u32,
 ) -> Option<(u64, u64, u32)> {
     let ind = match I_MODE {
         1 => true,
@@ -1751,7 +2215,7 @@ fn word_fast<const FULL: bool, const I_MODE: u8>(
     }
     let (next_ws, next_na) = if FULL {
         let next = unsafe { *b.get_unchecked(base + 64) };
-        (is_ws(next), next >= 0x80)
+        (is_ws(next), may_start_unicode_ws(next))
     } else {
         (false, false)
     };
@@ -1781,7 +2245,8 @@ fn word_fast<const FULL: bool, const I_MODE: u8>(
         | top_bit(m.d, 2)
         | top_bit(m.ws, 4)
         | top_bit(m.l, 5)
-        | (((bad >> 61) as u32) << BAD3_SHIFT);
+        | (((bad >> 61) as u32) << BAD3_SHIFT)
+        | x_out;
     Some((starts, bad, out_flags))
 }
 
@@ -1792,13 +2257,9 @@ unsafe fn word_block<S: Simd, const I_MODE: u8>(avail: &[u8], doc_len: usize, ba
         if (flags & F_SLOW) == 0 {
             let v = S::load64(avail.as_ptr().add(base));
             let mut m = S::classify_vec(v);
-            let mut ok = true;
-            if m.na != 0 {
-                let (_, _, utf8_ok) = S::resolve_latin1_vec(v, u64::MAX, &mut m);
-                ok = utf8_ok && m.na == 0;
-            }
-            if ok {
-                if let Some((s, bad, nf)) = word_fast::<true, I_MODE>(doc, base, indiv, flags, m, u64::MAX) {
+            let mut x = Ext::default();
+            if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, u64::MAX, flags, G_MARK_SYM, &mut m, &mut x) {
+                if let Some((s, bad, nf)) = word_fast::<true, I_MODE>(doc, base, indiv, flags, m, u64::MAX, x.out) {
                     return (s, bad, nf, true);
                 }
             }
@@ -1808,13 +2269,9 @@ unsafe fn word_block<S: Simd, const I_MODE: u8>(avail: &[u8], doc_len: usize, ba
     }
     if (flags & F_SLOW) == 0 {
         let (v, mut m, valid) = load_and_classify_tail::<S>(avail, doc_len, base);
-        let mut ok = true;
-        if m.na != 0 {
-            let (_, _, utf8_ok) = S::resolve_latin1_vec(v, valid, &mut m);
-            ok = utf8_ok && m.na == 0;
-        }
-        if ok {
-            if let Some((s, bad, nf)) = word_fast::<false, I_MODE>(doc, base, indiv, flags, m, valid) {
+        let mut x = Ext::default();
+        if m.na == 0 || resolve_block::<S>(v, avail, doc_len, base, valid, flags, G_MARK_SYM, &mut m, &mut x) {
+            if let Some((s, bad, nf)) = word_fast::<false, I_MODE>(doc, base, indiv, flags, m, valid, x.out) {
                 return (s, bad, nf, true);
             }
         }
@@ -1832,7 +2289,7 @@ fn word_slow(b: &[u8], base: usize, indiv: bool, flags: u32, slow: &mut SlowCarr
         let mut r = m;
         resolve_na::<false>(b, base, &mut r);
         if r.na == 0 {
-            if let Some(out) = word_fast::<true, 2>(b, base, indiv, flags, r, u64::MAX) {
+            if let Some(out) = word_fast::<true, 2>(b, base, indiv, flags, r, u64::MAX, 0) {
                 return out;
             }
         }
@@ -1915,8 +2372,8 @@ pub fn block(kind: Pretok, b: &[u8], base: usize, c: Carry) -> Block {
 #[inline(always)]
 unsafe fn block_with<S: Simd>(kind: Pretok, b: &[u8], base: usize, flags: &mut u32, slow: &mut SlowCarry) -> (u64, u64) {
     let (s, bad, out_flags, _) = match kind {
-        Pretok::Generic { max_digits, no_nl: false, .. } => generic_block::<S, { u32::MAX }, false>(b, b.len(), base, max_digits, *flags, slow),
-        Pretok::Generic { max_digits, no_nl: true, .. } => generic_block::<S, { u32::MAX }, true>(b, b.len(), base, max_digits, *flags, slow),
+        Pretok::Generic { max_digits, no_nl: false, marks } => generic_block::<S, { u32::MAX }, false>(b, b.len(), base, max_digits, marks, *flags, slow),
+        Pretok::Generic { max_digits, no_nl: true, marks } => generic_block::<S, { u32::MAX }, true>(b, b.len(), base, max_digits, marks, *flags, slow),
         Pretok::CamelCase { contractions, max_digits } => camel_block::<S, 2, { u32::MAX }>(b, b.len(), base, contractions, max_digits, *flags, slow),
         Pretok::Word(indiv) => word_block::<S, 2>(b, b.len(), base, indiv, *flags, slow),
     };
@@ -1931,7 +2388,7 @@ pub fn block_m(kind: Pretok, b: &[u8], base: usize, c: &mut Carry) -> (u64, u64)
     #[cfg(target_arch = "aarch64")]
     {
         match kind {
-            Pretok::Generic { max_digits, no_nl, .. } => generic_m_neon(b, base, max_digits, no_nl, c),
+            Pretok::Generic { max_digits, no_nl, marks } => generic_m_neon(b, base, max_digits, no_nl, marks, c),
             Pretok::CamelCase { contractions, max_digits } => camel_m_neon(b, base, contractions, max_digits, c),
             Pretok::Word(indiv) => word_m_neon(b, base, indiv, c),
         }
@@ -1940,17 +2397,17 @@ pub fn block_m(kind: Pretok, b: &[u8], base: usize, c: &mut Carry) -> (u64, u64)
     {
         match x86_tier() {
             3 | 4 => match kind {
-                Pretok::Generic { max_digits, no_nl, .. } => unsafe { generic_m_avx512(b, base, max_digits, no_nl, c) },
+                Pretok::Generic { max_digits, no_nl, marks } => unsafe { generic_m_avx512(b, base, max_digits, no_nl, marks, c) },
                 Pretok::CamelCase { contractions, max_digits } => unsafe { camel_m_avx512(b, base, contractions, max_digits, c) },
                 Pretok::Word(indiv) => unsafe { word_m_avx512(b, base, indiv, c) },
             },
             2 => match kind {
-                Pretok::Generic { max_digits, no_nl, .. } => unsafe { generic_m_avx2(b, base, max_digits, no_nl, c) },
+                Pretok::Generic { max_digits, no_nl, marks } => unsafe { generic_m_avx2(b, base, max_digits, no_nl, marks, c) },
                 Pretok::CamelCase { contractions, max_digits } => unsafe { camel_m_avx2(b, base, contractions, max_digits, c) },
                 Pretok::Word(indiv) => unsafe { word_m_avx2(b, base, indiv, c) },
             },
             _ => match kind {
-                Pretok::Generic { max_digits, no_nl, .. } => unsafe { generic_m_sse2(b, base, max_digits, no_nl, c) },
+                Pretok::Generic { max_digits, no_nl, marks } => unsafe { generic_m_sse2(b, base, max_digits, no_nl, marks, c) },
                 Pretok::CamelCase { contractions, max_digits } => unsafe { camel_m_sse2(b, base, contractions, max_digits, c) },
                 Pretok::Word(indiv) => unsafe { word_m_sse2(b, base, indiv, c) },
             },
@@ -1969,11 +2426,11 @@ fn word_m_neon(b: &[u8], base: usize, indiv: bool, c: &mut Carry) -> (u64, u64) 
 }
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn generic_m_neon(b: &[u8], base: usize, max_digits: u32, no_nl: bool, c: &mut Carry) -> (u64, u64) {
+fn generic_m_neon(b: &[u8], base: usize, max_digits: u32, no_nl: bool, marks: bool, c: &mut Carry) -> (u64, u64) {
     let (s, bad, nf, _) = if no_nl {
-        unsafe { generic_block::<Neon, { u32::MAX }, true>(b, b.len(), base, max_digits, c.flags, &mut c.slow) }
+        unsafe { generic_block::<Neon, { u32::MAX }, true>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow) }
     } else {
-        unsafe { generic_block::<Neon, { u32::MAX }, false>(b, b.len(), base, max_digits, c.flags, &mut c.slow) }
+        unsafe { generic_block::<Neon, { u32::MAX }, false>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow) }
     };
     c.flags = nf;
     (s, bad)
@@ -1995,11 +2452,11 @@ unsafe fn word_m_avx512(b: &[u8], base: usize, indiv: bool, c: &mut Carry) -> (u
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt")]
-unsafe fn generic_m_avx512(b: &[u8], base: usize, max_digits: u32, no_nl: bool, c: &mut Carry) -> (u64, u64) {
+unsafe fn generic_m_avx512(b: &[u8], base: usize, max_digits: u32, no_nl: bool, marks: bool, c: &mut Carry) -> (u64, u64) {
     let (s, bad, nf, _) = if no_nl {
-        generic_block::<Avx512, { u32::MAX }, true>(b, b.len(), base, max_digits, c.flags, &mut c.slow)
+        generic_block::<Avx512, { u32::MAX }, true>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow)
     } else {
-        generic_block::<Avx512, { u32::MAX }, false>(b, b.len(), base, max_digits, c.flags, &mut c.slow)
+        generic_block::<Avx512, { u32::MAX }, false>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow)
     };
     c.flags = nf;
     (s, bad)
@@ -2021,11 +2478,11 @@ unsafe fn word_m_avx2(b: &[u8], base: usize, indiv: bool, c: &mut Carry) -> (u64
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-unsafe fn generic_m_avx2(b: &[u8], base: usize, max_digits: u32, no_nl: bool, c: &mut Carry) -> (u64, u64) {
+unsafe fn generic_m_avx2(b: &[u8], base: usize, max_digits: u32, no_nl: bool, marks: bool, c: &mut Carry) -> (u64, u64) {
     let (s, bad, nf, _) = if no_nl {
-        generic_block::<Avx2, { u32::MAX }, true>(b, b.len(), base, max_digits, c.flags, &mut c.slow)
+        generic_block::<Avx2, { u32::MAX }, true>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow)
     } else {
-        generic_block::<Avx2, { u32::MAX }, false>(b, b.len(), base, max_digits, c.flags, &mut c.slow)
+        generic_block::<Avx2, { u32::MAX }, false>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow)
     };
     c.flags = nf;
     (s, bad)
@@ -2047,11 +2504,11 @@ unsafe fn word_m_sse2(b: &[u8], base: usize, indiv: bool, c: &mut Carry) -> (u64
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
-unsafe fn generic_m_sse2(b: &[u8], base: usize, max_digits: u32, no_nl: bool, c: &mut Carry) -> (u64, u64) {
+unsafe fn generic_m_sse2(b: &[u8], base: usize, max_digits: u32, no_nl: bool, marks: bool, c: &mut Carry) -> (u64, u64) {
     let (s, bad, nf, _) = if no_nl {
-        generic_block::<Sse2, { u32::MAX }, true>(b, b.len(), base, max_digits, c.flags, &mut c.slow)
+        generic_block::<Sse2, { u32::MAX }, true>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow)
     } else {
-        generic_block::<Sse2, { u32::MAX }, false>(b, b.len(), base, max_digits, c.flags, &mut c.slow)
+        generic_block::<Sse2, { u32::MAX }, false>(b, b.len(), base, max_digits, marks, c.flags, &mut c.slow)
     };
     c.flags = nf;
     (s, bad)
@@ -2283,7 +2740,7 @@ unsafe fn fill_bad_body<S: Simd>(
     loop {
         if *pos >= lim {
             if *pos > lim && scan.dirty_lo_p1 == 0 {
-                scan.dirty_lo_p1 = lim + 1;
+                scan.dirty_lo_p1 = lim + lc_count(*flags) + 1;
             }
             *base = *pos;
             *flags = F_FORCED0;
@@ -2321,7 +2778,7 @@ unsafe fn fill_bad_body<S: Simd>(
         *pos = end;
         if *k >= limit + SCAN_SLACK - 1 {
             if *pos > lim && scan.dirty_lo_p1 == 0 {
-                scan.dirty_lo_p1 = lim + 1;
+                scan.dirty_lo_p1 = lim + lc_count(*flags) + 1;
             }
             scan.pos = *pos;
             scan.base = *pos;
@@ -2438,10 +2895,14 @@ unsafe fn fill_loop<S: Simd>(
             base = pos;
             flags = F_FORCED0;
         }
+        let flags_in = flags;
         let (starts, bad, next_flags, utf8_ok) = step(avail, doc_len, base, flags, &mut scan.carry.slow);
         if !utf8_ok {
             if scan.dirty_lo_p1 == 0 {
-                scan.dirty_lo_p1 = base + 1;
+                // The previous block validated the character it left
+                // straddling into this one (`LC_*`): start after it, so the
+                // span begins on a character boundary.
+                scan.dirty_lo_p1 = base + lc_count(flags_in) + 1;
             }
         } else if scan.dirty_lo_p1 != 0 {
             if scan.check_utf8 && !scan.bad_utf8 && !validate_dirty_span(b, scan.dirty_lo_p1 - 1, base) {
@@ -2505,7 +2966,8 @@ fn fill_word_neon<const I_MODE: u8>(scan: &mut Scan, kind: Pretok, avail: &[u8],
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fill_generic_neon<const K: u32, const NO_NL: bool>(scan: &mut Scan, kind: Pretok, avail: &[u8], doc_len: usize, stop: usize, max_digits: u32, out: &mut [u32], k: usize, limit: usize) -> usize {
-    unsafe { fill_loop::<Neon>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Neon, K, NO_NL>(a, dl, base, max_digits, f, s), handle_bad_neon) }
+    let marks = matches!(kind, Pretok::Generic { marks: true, .. });
+    unsafe { fill_loop::<Neon>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Neon, K, NO_NL>(a, dl, base, max_digits, marks, f, s), handle_bad_neon) }
 }
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
@@ -2524,7 +2986,8 @@ unsafe fn fill_word_avx512_vbmi2<const I_MODE: u8>(scan: &mut Scan, kind: Pretok
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,bmi1,bmi2,lzcnt,popcnt")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fill_generic_avx512_vbmi2<const K: u32, const NO_NL: bool>(scan: &mut Scan, kind: Pretok, avail: &[u8], doc_len: usize, stop: usize, max_digits: u32, out: &mut [u32], k: usize, limit: usize) -> usize {
-    fill_loop::<Avx512Vbmi2>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Avx512Vbmi2, K, NO_NL>(a, dl, base, max_digits, f, s), handle_bad_avx512_vbmi2)
+    let marks = matches!(kind, Pretok::Generic { marks: true, .. });
+    fill_loop::<Avx512Vbmi2>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Avx512Vbmi2, K, NO_NL>(a, dl, base, max_digits, marks, f, s), handle_bad_avx512_vbmi2)
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,bmi1,bmi2,lzcnt,popcnt")]
@@ -2543,7 +3006,8 @@ unsafe fn fill_word_avx512<const I_MODE: u8>(scan: &mut Scan, kind: Pretok, avai
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fill_generic_avx512<const K: u32, const NO_NL: bool>(scan: &mut Scan, kind: Pretok, avail: &[u8], doc_len: usize, stop: usize, max_digits: u32, out: &mut [u32], k: usize, limit: usize) -> usize {
-    fill_loop::<Avx512>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Avx512, K, NO_NL>(a, dl, base, max_digits, f, s), handle_bad_avx512)
+    let marks = matches!(kind, Pretok::Generic { marks: true, .. });
+    fill_loop::<Avx512>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Avx512, K, NO_NL>(a, dl, base, max_digits, marks, f, s), handle_bad_avx512)
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt")]
@@ -2562,7 +3026,8 @@ unsafe fn fill_word_avx2<const I_MODE: u8>(scan: &mut Scan, kind: Pretok, avail:
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fill_generic_avx2<const K: u32, const NO_NL: bool>(scan: &mut Scan, kind: Pretok, avail: &[u8], doc_len: usize, stop: usize, max_digits: u32, out: &mut [u32], k: usize, limit: usize) -> usize {
-    fill_loop::<Avx2>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Avx2, K, NO_NL>(a, dl, base, max_digits, f, s), handle_bad_avx2)
+    let marks = matches!(kind, Pretok::Generic { marks: true, .. });
+    fill_loop::<Avx2>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Avx2, K, NO_NL>(a, dl, base, max_digits, marks, f, s), handle_bad_avx2)
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
@@ -2581,7 +3046,8 @@ unsafe fn fill_word_sse2(scan: &mut Scan, kind: Pretok, avail: &[u8], doc_len: u
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fill_generic_sse2<const NO_NL: bool>(scan: &mut Scan, kind: Pretok, avail: &[u8], doc_len: usize, stop: usize, max_digits: u32, out: &mut [u32], k: usize, limit: usize) -> usize {
-    fill_loop::<Sse2>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Sse2, { u32::MAX }, NO_NL>(a, dl, base, max_digits, f, s), handle_bad_sse2)
+    let marks = matches!(kind, Pretok::Generic { marks: true, .. });
+    fill_loop::<Sse2>(scan, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Sse2, { u32::MAX }, NO_NL>(a, dl, base, max_digits, marks, f, s), handle_bad_sse2)
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
@@ -2704,8 +3170,8 @@ impl Scan {
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         match kind {
             Pretok::Word(indiv) => unsafe { fill_loop::<Scalar>(self, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| word_block::<Scalar, 2>(a, dl, base, indiv, f, s), handle_bad_scalar) },
-            Pretok::Generic { max_digits, no_nl: false, .. } => unsafe { fill_loop::<Scalar>(self, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Scalar, { u32::MAX }, false>(a, dl, base, max_digits, f, s), handle_bad_scalar) },
-            Pretok::Generic { max_digits, no_nl: true, .. } => unsafe { fill_loop::<Scalar>(self, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Scalar, { u32::MAX }, true>(a, dl, base, max_digits, f, s), handle_bad_scalar) },
+            Pretok::Generic { max_digits, no_nl: false, marks } => unsafe { fill_loop::<Scalar>(self, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Scalar, { u32::MAX }, false>(a, dl, base, max_digits, marks, f, s), handle_bad_scalar) },
+            Pretok::Generic { max_digits, no_nl: true, marks } => unsafe { fill_loop::<Scalar>(self, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| generic_block::<Scalar, { u32::MAX }, true>(a, dl, base, max_digits, marks, f, s), handle_bad_scalar) },
             Pretok::CamelCase { contractions, max_digits } => unsafe { fill_loop::<Scalar>(self, kind, avail, doc_len, stop, out, k, limit, |a, dl, base, f, s| camel_block::<Scalar, 2, { u32::MAX }>(a, dl, base, contractions, max_digits, f, s), handle_bad_scalar) },
         }
     }
@@ -2931,6 +3397,142 @@ mod tests {
                     let pre: String = "x".repeat(off % 9);
                     let (l, r) = run.split_at(off.min(run.len()));
                     check(&format!("{pre}{l}{o}{r}{run}{o}{run}"));
+                }
+            }
+        }
+    }
+
+    /// Text dense in non-Latin scripts (Cyrillic, Arabic, Han, kana, CJK and
+    /// fullwidth punctuation) mixed with everything the grammars care about:
+    /// characters straddle block edges at every offset, and the classes the
+    /// fast rules do not model (marks, non-ASCII digits and spaces) appear too.
+    fn multi_text(seed: &mut u64) -> String {
+        const POOL: &[&str] = &[
+            "привет", " мир", "Привет", " МИР", "ёлка", "Ёж", "ъ", "Щука", "Ѣ", "ѣ", "Ґ", "ґ", "і", "Ї", "ӏ", "Ӏ",
+            "مرحبا", " بالعالم", "ـ", "،", "؟", "؛", "پ", "گ", "ی", "۔", "\u{064E}", "\u{0651}", "١٢٣", "۴",
+            "中文", "汉字测试", "。", "、", "，", "：", "（", "）", "「", "」", "《", "》", "\u{3000}", "１２", "Ａ", "ｂ", "〇", "々",
+            "ひらがな", "カタカナ", "ー", "・", "\u{3099}",
+            "é", "É", "ß", "«", "»", "—", "–", "…", "“", "”", "’", "\u{00a0}", "№", "€", "°", "·", "ª", "µ", "²", "½",
+            "\u{0301}", "e\u{0301}", "😀", "👋🏽", "\u{200c}", "\u{200d}", "\u{fe0f}", "\u{2028}", "ǅ", "ʰ", "Ω", "ω",
+            "a", "Z", "hello", " World", "HTTPServer", "camelCase", "'s", "'S", "'ll", "'", "0", "123", "4567",
+            " ", "  ", "   ", "\t", "\n", "\r\n", "\n\n", ".", ",", "!", "/", "//", "-", "(", ")", "\"", "#",
+        ];
+        let n = (lcg(seed) % 160) as usize;
+        (0..n).map(|_| POOL[(lcg(seed) as usize) % POOL.len()]).collect()
+    }
+
+    /// Mostly one script for a long stretch (so many consecutive blocks take
+    /// the extended path), with sparse ASCII, digits and punctuation.
+    fn script_text(seed: &mut u64) -> String {
+        const SCRIPTS: &[&[&str]] = &[
+            &["в", "е", "р", "а", "Т", "Л", "ё", "Ё", "ы", "щ", "Ж", " ", " ", ", ", ". ", "«", "»", " — ", "1", "2024", "\n", "'s", "A", "b"],
+            &["ا", "ل", "م", "ب", "ة", "ي", "ـ", "پ", " ", " ", "، ", "؟", ".", "\u{064E}", "1", "12", "\n", "x", "Y", "«"],
+            &["中", "文", "汉", "字", "测", "试", "国", "人", "。", "、", "，", "：", "（", "）", "“", "”", "１", "2", " ", "\n", "A", "b", "々"],
+            &["ひ", "ら", "が", "な", "カ", "タ", "ー", "・", "漢", "字", "。", "、", "「", "」", " ", "1", "\n", "Ab"],
+        ];
+        let pool = SCRIPTS[(lcg(seed) as usize) % SCRIPTS.len()];
+        let n = (lcg(seed) % 500) as usize;
+        (0..n).map(|_| pool[(lcg(seed) as usize) % pool.len()]).collect()
+    }
+
+    #[test]
+    fn block_scan_equals_serial_multilingual() {
+        let mut seed = 8080u64;
+        for _ in 0..iters() {
+            check(&multi_text(&mut seed));
+        }
+    }
+
+    #[test]
+    fn block_scan_equals_serial_scripts() {
+        let mut seed = 9090u64;
+        for _ in 0..iters() / 2 {
+            check(&script_text(&mut seed));
+        }
+    }
+
+    /// Every BMP character (and a sample of astral ones) in a fixed set of
+    /// contexts, shifted so that over consecutive code points it sits at every
+    /// offset of a 64-byte block, including straddling the block end.
+    #[test]
+    fn block_scan_every_char_every_alignment() {
+        let cps = (0x80u32..0x10000).filter(|c| !(0xD800..0xE000).contains(c))
+            .chain((0x10000u32..0x20000).step_by(97))
+            .chain(0x1F300u32..0x1F700);
+        for cp in cps {
+            let ch = char::from_u32(cp).unwrap();
+            let pre = "x".repeat((cp as usize * 7) % 64);
+            let t = format!("{pre}{ch}a{ch}{ch} Z{ch}1{ch}.{ch}\n{ch}{ch}'s {ch}A{ch}{ch}é{ch}漢{ch}п{ch}Ж{ch}  {ch}AB {ch}Ж. 中{ch}QÉ1{ch}");
+            check(&t);
+        }
+    }
+
+    /// Combining marks after symbols: inside a symbol run (` ?[^\s\p{L}\p{N}]+`)
+    /// a mark joins the run, at a chunk start it begins a word, so the fast
+    /// rules leave such marks to the serial scan. Every mark, at every
+    /// alignment of the symbol-mark boundary.
+    #[test]
+    fn block_scan_marks_after_symbols() {
+        let marks: Vec<char> = (0x300u32..0x10000).filter(|&c| crate::unicode::is_mark(c)).filter_map(char::from_u32).collect();
+        assert!(marks.len() > 800, "{} marks", marks.len());
+        for (i, &ch) in marks.iter().enumerate() {
+            for a in [0usize, 1, 2, 3, 5, 8, 13, 21, 34, 55, 60, 61, 62, 63] {
+                let pre = "x".repeat((a + i) % 64);
+                let t = format!("{pre} (({ch}ab x.,{ch}{ch}y a ({ch} ?!{ch}1 -{ch}z ،{ch}ك ({ch}\n{ch}( {ch}{ch}A{ch}b \"{ch}'s");
+                check(&t);
+            }
+        }
+    }
+
+    /// The fused UTF-8 check on multilingual text: valid text must pass at any
+    /// alignment, and any corruption (stray/missing continuation bytes,
+    /// truncation, overlongs, surrogates) must fail.
+    #[test]
+    fn fill_in_validates_multilingual_utf8() {
+        let mut seed = 6060u64;
+        for it in 0..6000 {
+            let t = if it % 2 == 0 { multi_text(&mut seed) } else { script_text(&mut seed) };
+            let mut buf = t.into_bytes();
+            if buf.is_empty() {
+                continue;
+            }
+            match lcg(&mut seed) % 6 {
+                0 => {}
+                1 => {
+                    let p = (lcg(&mut seed) as usize) % buf.len();
+                    buf[p] = 0x80 | (lcg(&mut seed) as u8 & 0x7F);
+                }
+                2 => {
+                    let p = (lcg(&mut seed) as usize) % buf.len();
+                    buf.truncate(p);
+                }
+                3 => {
+                    let p = (lcg(&mut seed) as usize) % buf.len();
+                    buf.remove(p);
+                }
+                4 => {
+                    let p = (lcg(&mut seed) as usize) % (buf.len() + 1);
+                    let bad: &[&[u8]] = &[b"\xC0\x80", b"\xE0\x80\x80", b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xD0", b"\xE4\xB8", b"\xFF"];
+                    let x = bad[(lcg(&mut seed) as usize) % bad.len()];
+                    buf.splice(p..p, x.iter().copied());
+                }
+                _ => {
+                    let p = (lcg(&mut seed) as usize) % buf.len();
+                    buf[p] = 0xC0 | (lcg(&mut seed) as u8 & 0x3F);
+                }
+            }
+            let want_ok = std::str::from_utf8(&buf).is_ok();
+            for &kind in &[KINDS[0], KINDS[3], KINDS[4], KINDS[5], KINDS[9]] {
+                for lim in [7usize, 512] {
+                    let mut sc = Scan::new_checked(0, true);
+                    let mut out = vec![0u32; lim + SCAN_SLACK];
+                    loop {
+                        let k = sc.fill_in(kind, &buf, buf.len(), buf.len(), &mut out, 0, lim);
+                        if k == 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(sc.finish_utf8(&buf, buf.len()), want_ok, "utf8 mismatch {kind:?} lim={lim} on {buf:?}");
                 }
             }
         }

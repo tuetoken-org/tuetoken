@@ -35,6 +35,8 @@ fn ab_cold() {
 
 pub static NO_PIPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static NO_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+pub static NO_WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Component costs of the batched pipeline (single core, warm).
 #[test]

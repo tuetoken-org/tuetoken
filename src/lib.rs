@@ -11,6 +11,11 @@
 mod blockscan;
 mod bpe;
 mod chunk_table;
+mod cut;
+mod ordered;
+mod raw_obj;
+mod spare;
+mod team;
 mod cjk;
 mod fast_load;
 mod norm;
@@ -19,15 +24,21 @@ mod pretok_pipe;
 mod unicode;
 mod unicode_tables;
 mod utf8_simd;
+#[cfg(target_arch = "x86_64")]
+mod engine;
+#[cfg(target_arch = "x86_64")]
+mod wide;
 
-use utf8_simd::{latin1_to_utf8_append, ucs2_to_utf8_append, ucs4_to_utf8_append, ucs4_to_utf8_ptr, units_to_utf8, utf8_len};
+use utf8_simd::{latin1_to_utf8_append, ucs2_to_utf8_append, ucs2_to_utf8_ptr, ucs4_to_utf8_append, ucs4_to_utf8_ptr, units_to_utf8, utf8_len};
 #[cfg(target_arch = "x86_64")]
 use utf8_simd::has_avx2_bmi1;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -37,6 +48,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use pretok::Pretok;
 
+/// Shortest text for the vector pipeline (`engine.rs`).
+#[cfg(target_arch = "x86_64")]
+const WIDE_MIN_BYTES: usize = 1;
 #[cfg(target_arch = "x86_64")]
 const X86_PF_DIST: usize = 24;
 #[cfg(not(target_arch = "x86_64"))]
@@ -101,14 +115,149 @@ fn bytes_to_unicode_table() -> [u16; 324] {
     c2b
 }
 
-/// Build a Python str from decoded bytes in one CPython pass (UTF-8 validation,
-/// U+FFFD replacement, and PyUnicode construction in a single scan, avoiding
-/// double validation and avoiding `String::from_utf8_lossy` heap allocation on
-/// invalid UTF-8).
+/// Untrack a fresh list that holds only ints from the cyclic GC. Ints can't
+/// form reference cycles, so the collector never needs to walk such a list;
+/// left tracked, every collection while it is young walks every element
+/// twice, which for a big `encode_*_batch` result costs more than encoding it.
+/// (Like CPython's own untracking of atomic-only tuples and dicts; a list
+/// later made part of a cycle by the caller would not be collected.)
+/// Caller holds the GIL; `list` is not yet visible to Python code.
+#[inline(always)]
+unsafe fn untrack_int_list(list: *mut pyo3::ffi::PyObject) {
+    #[cfg(not(any(PyPy, GraalPy)))]
+    pyo3::ffi::PyObject_GC_UnTrack(list as *mut std::ffi::c_void);
+    #[cfg(any(PyPy, GraalPy))]
+    let _ = list;
+}
+
+/// `(chars, largest byte)` of UTF-8 `b` (chars = non-continuation bytes).
+fn utf8_stats(b: &[u8]) -> (usize, u8) {
+    let (mut chars, mut mx) = (0usize, 0u8);
+    for c in b.chunks(255 * 32) {
+        let (mut cnt, mut m) = ([0u8; 32], [0u8; 32]);
+        let mut it = c.chunks_exact(32);
+        for blk in &mut it {
+            for j in 0..32 {
+                cnt[j] += ((blk[j] as i8) >= -64) as u8;
+                m[j] = m[j].max(blk[j]);
+            }
+        }
+        for &x in it.remainder() {
+            chars += ((x as i8) >= -64) as usize;
+            mx = mx.max(x);
+        }
+        chars += cnt.iter().map(|&x| x as usize).sum::<usize>();
+        mx = mx.max(m.iter().copied().max().unwrap_or(0));
+    }
+    (chars, mx)
+}
+
+/// For valid UTF-8 `b`: `(chars, maxchar)` to build its `str` with
+/// `PyUnicode_New` (`maxchar` 127 / 255 / 0xFFFF / 0x10FFFF picks the
+/// canonical kind: the largest byte gives the largest code point's range).
+/// None for invalid UTF-8, and for one Latin-1 char, which CPython's decoder
+/// returns as its shared single-character string.
+fn utf8_plan(b: &[u8]) -> Option<(usize, u32)> {
+    simdutf8::basic::from_utf8(b).ok()?;
+    let (chars, mx) = utf8_stats(b);
+    let maxchar = if mx < 0x80 { 127 } else if mx < 0xC4 { 255 } else if mx < 0xF0 { 0xFFFF } else { 0x10FFFF };
+    if chars == 1 && maxchar == 255 {
+        return None;
+    }
+    Some((chars, maxchar))
+}
+
+/// Valid UTF-8 with every code point `< 0x100` -> Latin-1 at `dst`.
+#[inline]
+unsafe fn utf8_to_ucs1(src: &[u8], dst: *mut u8) -> usize {
+    utf8_simd::utf8_to_latin1(src, dst)
+}
+
+/// Valid UTF-8 with every code point `< 0x10000` -> UCS2 at `dst`.
+#[inline]
+unsafe fn utf8_to_ucs2(src: &[u8], dst: *mut u16) -> usize {
+    utf8_simd::utf8_to_ucs2(src, dst)
+}
+
+/// Valid UTF-8 -> UCS4 at `dst`.
+unsafe fn utf8_to_ucs4(src: &[u8], dst: *mut u32) {
+    let (n, p) = (src.len(), src.as_ptr());
+    let (mut i, mut o) = (0usize, 0usize);
+    while i < n {
+        let b = *p.add(i) as u32;
+        let c1 = || (*p.add(i + 1) as u32) & 0x3F;
+        let (c, l) = if b < 0x80 {
+            (b, 1)
+        } else if b < 0xE0 {
+            (((b & 0x1F) << 6) | c1(), 2)
+        } else if b < 0xF0 {
+            (((b & 0x0F) << 12) | (c1() << 6) | (*p.add(i + 2) as u32 & 0x3F), 3)
+        } else {
+            (((b & 0x07) << 18) | (c1() << 12) | ((*p.add(i + 2) as u32 & 0x3F) << 6) | (*p.add(i + 3) as u32 & 0x3F), 4)
+        };
+        *dst.add(o) = c;
+        i += l;
+        o += 1;
+    }
+}
+
+/// Write valid UTF-8 `src` into the data `dst` of a fresh `str` made by
+/// `PyUnicode_New(chars, maxchar)` from `utf8_plan(src)`. Touches no
+/// Python state, so it may run on any thread.
+unsafe fn utf8_fill_raw(dst: *mut u8, src: &[u8], maxchar: u32) {
+    match maxchar {
+        127 => std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()),
+        255 => {
+            utf8_to_ucs1(src, dst);
+        }
+        0xFFFF => {
+            utf8_to_ucs2(src, dst as *mut u16);
+        }
+        _ => utf8_to_ucs4(src, dst as *mut u32),
+    }
+}
+
+/// Copy `n` bytes in 16-byte blocks: reads and writes up to 15 bytes past
+/// `src + n` / `dst + n`, so both must have that room.
+#[inline(always)]
+unsafe fn copy16_over(src: *const u8, dst: *mut u8, n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        std::ptr::copy_nonoverlapping(src.add(i), dst.add(i), 16);
+        i += 16;
+    }
+}
+
+/// Write UCS2 `units` into the data `dst` of a fresh `str` of `kind` (2:
+/// as is; 0 / 1: every unit is `< 0x100`).
+unsafe fn units_fill_raw(dst: *mut u8, units: &[u16], kind: u8) {
+    if kind == 2 {
+        std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, dst, units.len() * 2);
+    } else {
+        for (i, &u) in units.iter().enumerate() {
+            *dst.add(i) = u as u8;
+        }
+    }
+}
+
+/// Build a Python str from decoded bytes. Valid UTF-8 (the usual case) is
+/// transcoded straight into a `str` of the right kind; invalid bytes go
+/// through CPython's decoder (U+FFFD replacement, exactly CPython's rules).
 #[inline]
 fn bytes_to_pystr<'py>(py: Python<'py>, buf: &[u8]) -> Bound<'py, PyString> {
     if buf.is_empty() {
         return PyString::new(py, "");
+    }
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+    if let Some((chars, maxchar)) = utf8_plan(buf) {
+        unsafe {
+            let obj = pyo3::ffi::PyUnicode_New(chars as pyo3::ffi::Py_ssize_t, maxchar);
+            if !obj.is_null() {
+                utf8_fill_raw(pyo3::ffi::PyUnicode_DATA(obj) as *mut u8, buf, maxchar);
+                return Bound::from_owned_ptr(py, obj).cast_into_unchecked();
+            }
+            pyo3::ffi::PyErr_Clear();
+        }
     }
     unsafe {
         let obj = pyo3::ffi::PyUnicode_DecodeUTF8(
@@ -161,10 +310,363 @@ struct DecodeEntry {
     data: [u8; 12],
     len: u8,
     flags: u8,
-    _pad: u16,
+    /// for building `str`s in the same pass: chars that start in the token
+    /// (saturating at 255), `str` kind, `DW_FAST` (see `wide_meta`)
+    wm: u16,
+}
+/// `DecodeEntry::wm`: a complete token of at most 255 chars
+const DW_FAST: u16 = 1 << 10;
+/// `DecodeEntry::wm`: as many ones from this bit on as the `str` kind says, so
+/// that the OR of a row's tokens has as many as its largest kind
+const DW_KIND_SHIFT: u32 = 11;
+/// `DecodeEntry::tail`: `DW_FAST`, and the bit of `len` that only
+/// `DEC_OUTLINE_LEN` has
+const TAIL_WHOLE: u32 = (DW_FAST as u32) << 16;
+const TAIL_LONG: u32 = 0x80;
+/// The decode loops fetch table entries this many tokens ahead.
+const DEC_AHEAD: usize = 32;
+
+/// One token's decoded text as UCS2 code units, for building `str`s of kind
+/// 2 (any BMP text past Latin-1: Cyrillic, Arabic, CJK, ...) directly.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Ucs2Entry {
+    /// `count <= 7` units inline; else `[off_lo, off_hi]` into
+    /// `WideDecode::arena2`
+    u: [u16; 7],
+    /// unit count (`U2_COUNT`), `str` kind, `U2_FAST`, `U2_SPECIAL`
+    n: u16,
+}
+const U2_COUNT: u16 = 0xFFF;
+/// a complete token of kind <= 2 and at most 4095 chars; others are decoded
+/// from their bytes (or send the row to the byte path)
+const U2_FAST: u16 = 1 << 14;
+const U2_SPECIAL: u16 = 1 << 15;
+
+/// `WideDecode::meta` bits: chars that start in the token (its bytes that
+/// are not UTF-8 continuation bytes), the `str` kind those chars need (0
+/// ascii, 1 latin-1, 2 ucs2, 3 ucs4: from the largest such byte), the bytes
+/// are complete UTF-8 on their own, special, and "can never be part of valid
+/// UTF-8" (then `WideDecode::piece` is unused).
+const WM_CHARS: u32 = 0xFF_FFFF;
+const WM_KIND_SHIFT: u32 = 24;
+const WM_COMPLETE: u32 = 1 << 26;
+const WM_SPECIAL: u32 = 1 << 27;
+const WM_INVALID: u32 = 1 << 28;
+
+/// `WideDecode::piece` of a token that is not complete UTF-8, as a step of
+/// the UTF-8 automaton over a row's tokens (state: continuation bytes still
+/// needed, and which ranges the next byte may be in):
+/// bits 0-1 `k_in`, its leading continuation bytes; bit 2, it is nothing
+/// else; bits 3-4 continuation bytes its last char still needs; bits 5-6 its
+/// first byte's range (0x80/0x90/0xA0/0xB0 + 0..15); bits 7-10 the ranges
+/// allowed for the next byte (after a lone E0 / ED / F0 / F4 lead).
+const WP_ALL_CONT: u16 = 1 << 2;
+
+/// Decode `bytes`, part of valid UTF-8, into chars at `put`, carrying a char
+/// split across calls in `cp` / `need` (start both at 0).
+#[inline(always)]
+fn utf8_carry(bytes: &[u8], cp: &mut u32, need: &mut u32, mut put: impl FnMut(u32)) {
+    for &b in bytes {
+        let b = b as u32;
+        if b & 0xC0 == 0x80 {
+            *cp = (*cp << 6) | (b & 0x3F);
+            *need -= 1;
+            if *need == 0 {
+                put(*cp);
+            }
+        } else if b < 0x80 {
+            put(b);
+        } else if b < 0xE0 {
+            (*cp, *need) = (b & 0x1F, 1);
+        } else if b < 0xF0 {
+            (*cp, *need) = (b & 0x0F, 2);
+        } else {
+            (*cp, *need) = (b & 0x07, 3);
+        }
+    }
+}
+
+/// `(WideDecode::meta without WM_SPECIAL, WideDecode::piece)` of token bytes `b`.
+fn wide_meta(b: &[u8]) -> (u32, u16) {
+    let (mut starts, mut lead) = (0u32, 0u8);
+    for &c in b.iter().filter(|&&c| c & 0xC0 != 0x80) {
+        starts += 1;
+        lead = lead.max(c);
+    }
+    let kind = if lead < 0x80 { 0 } else if lead < 0xC4 { 1 } else if lead < 0xF0 { 2 } else { 3 };
+    let m = starts.min(WM_CHARS) | (kind << WM_KIND_SHIFT);
+    if starts > WM_CHARS {
+        (m | WM_INVALID, 0)
+    } else if std::str::from_utf8(b).is_ok() {
+        (m | WM_COMPLETE, 0)
+    } else {
+        match utf8_piece(b) {
+            Some(p) => (m, p),
+            None => (m | WM_INVALID, 0),
+        }
+    }
+}
+
+/// `wide_meta` of the `len` bytes at `arena[off]`. Most tokens are short and
+/// complete UTF-8: these take no branch per byte.
+#[inline]
+fn wide_meta_at(arena: &[u8], off: usize, len: usize) -> (u32, u16) {
+    const HIGH: u128 = u128::from_ne_bytes([0x80; 16]);
+    if let (true, Some(b)) = (len <= 12, arena.get(off..off + 16)) {
+        let x = u128::from_le_bytes(b.try_into().unwrap()) & ((1u128 << (8 * len)) - 1);
+        // each byte's class in its bit 7; a shift by `k` tests bit `7 - k`
+        let high = x & HIGH;
+        if high == 0 {
+            return (len as u32 | WM_COMPLETE, 0);
+        }
+        let (cont, lead) = (high & !(x << 1), high & (x << 1));
+        let three = lead & (x << 2);
+        let is = |c: u8| {
+            let y = x ^ u128::from_ne_bytes([c; 16]);
+            !(((y & !HIGH) + !HIGH) | y | !HIGH)
+        };
+        // 4-byte characters, overlong ones and surrogates: the general way
+        let other = (three & (x << 3)) | is(0xC0) | is(0xC1) | ((is(0xE0) << 8) & !(x << 2)) | ((is(0xED) << 8) & (x << 2));
+        if other == 0 && cont == (lead << 8) | (three << 16) {
+            let past_latin1 = lead & ((x << 2) | (x << 3) | (x << 4) | (x << 5)) != 0;
+            return ((len as u32 - cont.count_ones()) | ((1 + past_latin1 as u32) << WM_KIND_SHIFT) | WM_COMPLETE, 0);
+        }
+    }
+    wide_meta(&arena[off..off + len])
+}
+
+/// The `WideDecode::piece` of `b`, a token that is not complete UTF-8; None
+/// if no context makes it valid (stray or excess continuation bytes, bad
+/// leads, overlongs, surrogates, > U+10FFFF).
+fn utf8_piece(b: &[u8]) -> Option<u16> {
+    let n = b.len();
+    let k_in = b.iter().take_while(|&&c| c & 0xC0 == 0x80).count();
+    if k_in > 3 || n == 0 {
+        return None;
+    }
+    let fb = if k_in > 0 { ((b[0] >> 4) & 3) as u16 } else { 0 };
+    if k_in == n {
+        return Some(k_in as u16 | WP_ALL_CONT | fb << 5 | 0xF << 7);
+    }
+    let (mut j, mut c_out, mut allowed) = (k_in, 0u16, 0xFu16);
+    while j < n {
+        let l = b[j];
+        let len = match l {
+            0x00..=0x7F => 1,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return None,
+        };
+        let take = len.min(n - j);
+        for q in 1..take {
+            let c = b[j + q];
+            let ok = c & 0xC0 == 0x80
+                && (q != 1
+                    || match l {
+                        0xE0 => c >= 0xA0,
+                        0xED => c <= 0x9F,
+                        0xF0 => c >= 0x90,
+                        0xF4 => c <= 0x8F,
+                        _ => true,
+                    });
+            if !ok {
+                return None;
+            }
+        }
+        if take < len {
+            c_out = (len - take) as u16;
+            if take == 1 {
+                allowed = match l {
+                    0xE0 => 0b1100,
+                    0xED => 0b0011,
+                    0xF0 => 0b1110,
+                    0xF4 => 0b0001,
+                    _ => 0xF,
+                };
+            }
+        }
+        j += take;
+    }
+    Some(k_in as u16 | c_out << 3 | fb << 5 | allowed << 7)
+}
+
+/// Per-token decoded text, so a row of complete tokens becomes its `str`
+/// without a UTF-8 decode: one pass sums chars and kinds, the next copies
+/// each token's code units into the new string.
+struct WideDecode {
+    meta: Vec<u32>,
+    /// see `utf8_piece` (tokens that are not complete UTF-8)
+    piece: Vec<u16>,
+    e2: Vec<Ucs2Entry>,
+    /// outline units, padded so 16-byte block copies may read past the end
+    arena2: Vec<u16>,
+}
+
+/// What the list of a document gets besides its tokens: ids before and after
+/// them, at most `budget` tokens (the last ones if `trunc_left`), and a second
+/// list of as many ones. With `early`, documents are read only as far as the
+/// budget needs.
+#[derive(Clone, Copy, Default)]
+struct RowFrame<'a> {
+    prefix: &'a [u32],
+    suffix: &'a [u32],
+    budget: Option<usize>,
+    trunc_left: bool,
+    mask: bool,
+    early: bool,
+}
+
+/// An array that parallel tasks fill, each of them its own elements.
+struct Slots<R>(*mut R);
+// SAFETY: see above
+unsafe impl<R: Send> Sync for Slots<R> {}
+impl<R> Slots<R> {
+    fn at(&self, i: usize) -> *mut R {
+        self.0.wrapping_add(i)
+    }
+}
+
+/// One decoded row (see `Tokenizer::raw_text`).
+enum RowText {
+    /// the finished `str`
+    Str(usize),
+    /// characters of `str` kind `kind` for a short one, at `at` (first a
+    /// byte offset in the buffer of the task)
+    Short { at: usize, chars: u32, kind: u8 },
+    /// its bytes, for CPython's decoder (not UTF-8, or a shared object)
+    Bytes(Vec<u8>),
+    /// not a list of plain ints
+    #[cfg_attr(not(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))), allow(dead_code))]
+    Unread,
+}
+
+/// How one decoded row becomes a `str` (see `decode_batch`).
+enum RowPlan {
+    /// valid text of `chars` chars and `str` kind `kind`, gathered straight
+    /// into its `str` once allocated (`Tokenizer::fill_row_text`)
+    Planned { chars: usize, kind: u8 },
+    /// gathered UTF-8; `maxchar` for `PyUnicode_New` (0 = CPython's decoder
+    /// builds it: invalid UTF-8, replaced as CPython does, or see `utf8_plan`)
+    Bytes { buf: Vec<u8>, chars: usize, maxchar: u32 },
+}
+
+/// Where a decode loop is: at token `i`, with `o` units written and `chars`
+/// characters in them; `seen` is the OR of the tokens' flags.
+struct DecodeAt {
+    i: usize,
+    o: usize,
+    chars: usize,
+    seen: u32,
+}
+
+/// Appends to `out` the bytes of tokens from `at` on, as long as they are what
+/// most tokens are: complete UTF-8, in the table itself (`e.tail() & odd ==
+/// TAIL_WHOLE`), and there is room for 16 bytes more, i.e. `o <= last`.
+/// Apart from the loop for other tokens, so that all it needs is in registers.
+///
+/// # Safety
+/// `at.o + 16` bytes at `out` for every `at.o <= last`.
+#[inline(never)]
+unsafe fn copy_whole_utf8(table: &[DecodeEntry], ids: &[u32], odd: u32, out: *mut u8, last: usize, at: &mut DecodeAt) {
+    let (tp, tn, n) = (table.as_ptr(), table.len(), ids.len());
+    let DecodeAt { mut i, mut o, mut chars, mut seen } = *at;
+    let mut stop = n.saturating_sub(DEC_AHEAD);
+    'row: loop {
+        let ahead = stop != n;
+        while i < stop {
+            if ahead {
+                chunk_table::prefetch(tp.wrapping_add(*ids.get_unchecked(i + DEC_AHEAD) as usize) as *const u8);
+            }
+            let t = *ids.get_unchecked(i) as usize;
+            if t >= tn || o > last {
+                break 'row;
+            }
+            let e = tp.add(t);
+            let x = (*e).tail();
+            if x & odd != TAIL_WHOLE {
+                break 'row;
+            }
+            std::ptr::copy_nonoverlapping(e as *const u8, out.add(o), 16);
+            o += (x & 0xFF) as usize;
+            chars += (x >> 16 & 0xFF) as usize;
+            seen |= x;
+            i += 1;
+        }
+        if stop == n {
+            break;
+        }
+        stop = n;
+    }
+    *at = DecodeAt { i, o, chars, seen };
+}
+
+/// `copy_whole_utf8` for tokens in UCS2 (`e.n & odd == U2_FAST`); does not
+/// count characters, which are units here. With `LONG` for tokens of up to 15
+/// units, else of up to 7: those are in the table itself. In text with many
+/// long words it is faster to always copy 15 than to guess which need it.
+///
+/// # Safety
+/// `at.o + 16` units at `out` for every `at.o <= last`; `odd` excludes tokens
+/// that are too long.
+#[inline(never)]
+unsafe fn copy_whole_ucs2<const LONG: bool>(w: &WideDecode, ids: &[u32], odd: u32, out: *mut u16, last: usize, at: &mut DecodeAt) {
+    let (tp, tn, n, far) = (w.e2.as_ptr(), w.e2.len(), ids.len(), w.arena2.as_ptr());
+    let DecodeAt { mut i, mut o, mut seen, .. } = *at;
+    let mut stop = n.saturating_sub(DEC_AHEAD);
+    'row: loop {
+        let ahead = stop != n;
+        while i < stop {
+            if ahead {
+                chunk_table::prefetch(tp.wrapping_add(*ids.get_unchecked(i + DEC_AHEAD) as usize) as *const u8);
+            }
+            let t = *ids.get_unchecked(i) as usize;
+            if t >= tn || o > last {
+                break 'row;
+            }
+            let e = tp.add(t);
+            let x = (*e).n as u32;
+            if x & odd != U2_FAST as u32 {
+                break 'row;
+            }
+            let k = (x & U2_COUNT as u32) as usize;
+            let mut src = e as *const [u64; 2];
+            if LONG {
+                // (`far` has room for reading 16 units from everywhere)
+                let at = if k > 7 { (*e).far() } else { 0 };
+                let rest = (far.add(at + 8) as *const [u64; 2]).read_unaligned();
+                (out.add(o + 8) as *mut [u64; 2]).write_unaligned(rest);
+                src = if k > 7 { far.add(at) as *const [u64; 2] } else { src };
+            }
+            (out.add(o) as *mut [u64; 2]).write_unaligned(src.read_unaligned());
+            o += k;
+            seen |= x;
+            i += 1;
+        }
+        if stop == n {
+            break;
+        }
+        stop = n;
+    }
+    (at.i, at.o, at.seen) = (i, o, seen);
+}
+
+impl Ucs2Entry {
+    /// Where a token of more than 7 units is in `WideDecode::arena2`
+    #[inline(always)]
+    fn far(&self) -> usize {
+        self.u[0] as usize | (self.u[1] as usize) << 16
+    }
 }
 
 impl DecodeEntry {
+    /// `len`, `flags` and `wm` as one number
+    #[inline(always)]
+    fn tail(&self) -> u32 {
+        self.len as u32 | (self.flags as u32) << 8 | (self.wm as u32) << 16
+    }
+
     #[inline(always)]
     fn outline_span(&self) -> (usize, usize) {
         let off = u32::from_ne_bytes([self.data[0], self.data[1], self.data[2], self.data[3]]) as usize;
@@ -173,7 +675,43 @@ impl DecodeEntry {
     }
 }
 
-/// Immortal shared token-id ints (CPython 3.12+, 64-bit, GIL builds).
+/// Address of a function that CPython exports without declaring it, or 0.
+#[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+fn python_symbol(name: &std::ffi::CStr) -> usize {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let rtld_default = -2isize as *mut std::ffi::c_void;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let rtld_default = std::ptr::null_mut();
+        // SAFETY: only looks the name up
+        unsafe { dlsym(rtld_default, name.as_ptr()) as usize }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        0
+    }
+}
+
+/// `minor` of the running Python 3.minor. From `Py_GetVersion()` ("3.12.3
+/// (main, ...)"): a function, unlike the `Py_Version` data symbol, which a
+/// Windows DLL import cannot link as a plain extern static.
+#[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+fn python_minor() -> Option<u32> {
+    // SAFETY: a static string
+    let v = unsafe { std::ffi::CStr::from_ptr(pyo3::ffi::Py_GetVersion()) }.to_bytes();
+    let mut it = v.split(|&c| c == b'.' || c == b' ').map(|p| std::str::from_utf8(p).ok()?.parse::<u32>().ok());
+    if it.next()?? != 3 {
+        return None;
+    }
+    it.next()?
+}
+
+/// Token-id ints that lie next to each other (CPython 3.12+, 64-bit, GIL builds).
 ///
 /// Returning `list[int]` means one INCREF per id when the list is built and one
 /// DECREF per id when it dies, each a write to a different int object: more
@@ -182,21 +720,49 @@ impl DecodeEntry {
 /// small ints and interned strings): INCREF / DECREF then only read it.
 ///
 /// One process-wide pool of such ints, grown under the GIL to the largest
-/// vocabulary seen, is shared by every tokenizer, so the memory is bounded by
-/// that vocabulary (~32 bytes per id) instead of one table per tokenizer, and a
-/// second tokenizer's first call just copies pointers. Off when the probe does
-/// not see an immortal word; `TUETOKEN_MORTAL_INTS=1` turns it off.
+/// vocabulary seen, is shared by every tokenizer. The int `i` is the 32 bytes at
+/// `base + 32 * i`, so a list is filled with arithmetic instead of a table of
+/// pointers, and `decode` gets an id from its pointer without reading the
+/// object. The interpreter keeps its own ints `0..=256` in the same way; there
+/// can only be one of each, so those are the ones used.
+///
+/// Off when the probe does not find exactly this layout;
+/// `TUETOKEN_MORTAL_INTS=1` turns it off.
 #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
-mod immortal_ints {
+mod int_pool {
     use pyo3::ffi;
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// How ints are made immortal, decided once: 1 = copy the small-int word
-    /// (3.12 / 3.13 layout: the word is exactly 0xFFFFFFFF, no flag bits),
-    /// 2 = call the interpreter's own `_Py_SetImmortal` (3.14+, where flags in
-    /// the high half matter and the word is not ours to invent).
-    static MODE: AtomicU8 = AtomicU8::new(0);
-    static SET_IMMORTAL: AtomicUsize = AtomicUsize::new(0);
+    /// An int object with one digit: refcount word, type, sign and number of
+    /// digits, digit.
+    type Obj = [u64; 4];
+    const SIZE: usize = std::mem::size_of::<Obj>();
+    /// The interpreter's own ints are `0..SMALL`.
+    const SMALL: usize = 257;
+    /// Most ints the pool takes. This reserves 32 MiB of addresses; memory is
+    /// used up to the largest vocabulary only.
+    const ROOM: usize = 1 << 20;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Pool {
+        /// address of the interpreter's 0
+        small: usize,
+        /// where the pool's own 0 would be
+        base: usize,
+        len: usize,
+    }
+
+    struct Made {
+        pool: Pool,
+        /// what every int of the pool starts with
+        head: [u64; 3],
+    }
+    /// `None`: not tried yet; `Some(None)`: not on this interpreter.
+    static MADE: std::sync::Mutex<Option<Option<Made>>> = std::sync::Mutex::new(None);
+    // the same for readers; `LEN` is written last, and 0 = no pool
+    static AT_SMALL: AtomicUsize = AtomicUsize::new(0);
+    static AT_BASE: AtomicUsize = AtomicUsize::new(0);
+    static LEN: AtomicUsize = AtomicUsize::new(0);
 
     unsafe fn word(p: *mut ffi::PyObject) -> *mut u64 {
         p as *mut u64 // ob_refcnt (and on 3.14+ ob_overflow / ob_flags)
@@ -207,152 +773,267 @@ mod immortal_ints {
         (*word(p) as u32 as i32) < 0 // CPython's _Py_IsImmortal on 64-bit GIL builds
     }
 
-    static STATE: AtomicU8 = AtomicU8::new(0); // 0 unchecked, 1 no, 2 yes
-
-    fn supported() -> bool {
-        let s = STATE.load(Ordering::Relaxed);
-        if s != 0 {
-            return s == 2;
-        }
-        // Linux and macOS only: the layout was tested there, not on Windows.
-        let ok = cfg!(all(target_endian = "little", unix))
-            && std::env::var_os("TUETOKEN_MORTAL_INTS").is_none()
-            && unsafe { probe() };
-        STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-        ok
-    }
-
-    #[cfg(unix)]
-    fn find_set_immortal() -> usize {
-        extern "C" {
-            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-        }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let rtld_default = -2isize as *mut std::ffi::c_void;
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let rtld_default = std::ptr::null_mut();
-        unsafe { dlsym(rtld_default, c"_Py_SetImmortal".as_ptr()) as usize }
-    }
-    #[cfg(not(unix))]
-    fn find_set_immortal() -> usize {
-        0
-    }
-
-    /// Pick a mode for the running interpreter and check it on a throwaway
-    /// int (leaked if it worked). Only versions whose layout was tested are
-    /// let in: 3.12 / 3.13 copy the small-int word, 3.14 calls
-    /// `_Py_SetImmortal`; anything else keeps ordinary ints.
-    unsafe fn probe() -> bool {
-        // Runtime version from `Py_GetVersion()` ("3.12.3 (main, ...)"): a
-        // function, unlike the `Py_Version` data symbol, which a Windows DLL
-        // import cannot link as a plain extern static.
-        let v = std::ffi::CStr::from_ptr(ffi::Py_GetVersion()).to_bytes();
-        let mut it = v.split(|&c| c == b'.' || c == b' ').map(|p| std::str::from_utf8(p).ok().and_then(|p| p.parse::<u32>().ok()));
-        let (Some(Some(3)), Some(Some(minor))) = (it.next(), it.next()) else {
-            return false;
-        };
-        let one = ffi::PyLong_FromLong(1);
-        if one.is_null() {
-            ffi::PyErr_Clear();
-            return false;
-        }
-        let small = *word(one);
-        ffi::Py_DecRef(one);
-        match minor {
-            12 | 13 if small == 0xFFFF_FFFF => MODE.store(1, Ordering::Relaxed),
-            14 => {
-                let f = find_set_immortal();
-                if f == 0 {
-                    return false;
-                }
-                SET_IMMORTAL.store(f, Ordering::Relaxed);
-                MODE.store(2, Ordering::Relaxed);
-            }
-            _ => return false,
-        }
-        let t = ffi::PyLong_FromLong(987_654_321);
-        if t.is_null() {
-            ffi::PyErr_Clear();
-            return false;
-        }
-        mark(t);
-        let w = *word(t);
-        ffi::Py_IncRef(t);
-        ffi::Py_IncRef(t);
-        ffi::Py_DecRef(t);
-        ffi::Py_DecRef(t);
-        let ok = reads_immortal(t) && *word(t) == w;
-        if !ok {
-            ffi::Py_DecRef(t); // not immortal after all: release our reference
-        }
-        ok
-    }
-
-    unsafe fn mark(p: *mut ffi::PyObject) {
-        if reads_immortal(p) {
-            return; // the interpreter's own static small ints: leave them be
-        }
-        if MODE.load(Ordering::Relaxed) == 1 {
-            *word(p) = 0xFFFF_FFFF;
-        } else {
-            let f: unsafe extern "C" fn(*mut ffi::PyObject) =
-                std::mem::transmute(SET_IMMORTAL.load(Ordering::Relaxed));
-            f(p);
-        }
-    }
-
-    /// Whether every int in a token-id table is immortal (false unless the
-    /// pool's probe passed on this interpreter). A table is built
-    /// whole either from the pool (all immortal) or from fresh ints (mortal,
-    /// except the interpreter's small ints); its last entry tells which, and
-    /// when even that one is immortal the table is all small ints.
-    #[inline]
-    pub(super) fn table_is_immortal(table: &[pyo3::Py<pyo3::PyAny>]) -> bool {
-        // only where the probe accepted this interpreter's immortal layout
-        if STATE.load(Ordering::Relaxed) != 2 {
-            return false;
-        }
-        match table.last() {
-            Some(p) => unsafe { reads_immortal(p.as_ptr()) },
-            None => false,
-        }
-    }
-
-    static POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-
-    /// Pointers to immortal ints `0..n`, or None when unsupported / on failure.
-    /// Caller holds the GIL.
-    pub(super) fn table(n: usize) -> Option<Vec<*mut ffi::PyObject>> {
-        if !supported() {
+    /// Check the layout on live objects and set up an empty pool. Only versions
+    /// whose layout was tested are let in: 3.12 / 3.13, where the word of an
+    /// immortal object is that of the small ints, and 3.14, where the
+    /// interpreter's own `_Py_SetImmortal` writes it (there are flags in it).
+    /// Linux and macOS only: Windows was not tested.
+    unsafe fn probe() -> Option<Made> {
+        if !cfg!(all(target_endian = "little", unix)) || std::env::var_os("TUETOKEN_MORTAL_INTS").is_some() {
             return None;
         }
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        while pool.len() < n {
-            let p = unsafe { ffi::PyLong_FromUnsignedLongLong(pool.len() as u64) };
-            if p.is_null() {
-                unsafe { ffi::PyErr_Clear() };
+        let minor = crate::python_minor()?;
+        // the small ints: next to each other, in order, immortal
+        let small = ffi::PyLong_FromLong(0) as usize;
+        for i in 0..SMALL {
+            let p = ffi::PyLong_FromLong(i as _);
+            if p as usize != small + SIZE * i || !reads_immortal(p) {
                 return None;
             }
-            unsafe { mark(p) };
-            pool.push(p as usize);
         }
-        Some(pool[..n].iter().map(|&p| p as *mut ffi::PyObject).collect())
+        // the pattern: an int made immortal (and leaked)
+        const X: u32 = 987_654_321;
+        let t = ffi::PyLong_FromLong(X as _);
+        if t.is_null() {
+            ffi::PyErr_Clear();
+            return None;
+        }
+        match minor {
+            12 | 13 if *word(small as *mut _) == 0xFFFF_FFFF => *word(t) = 0xFFFF_FFFF,
+            14 => {
+                let f = crate::python_symbol(c"_Py_SetImmortal");
+                if f == 0 {
+                    return None;
+                }
+                let f: unsafe extern "C" fn(*mut ffi::PyObject) = std::mem::transmute(f);
+                f(t);
+            }
+            _ => return None,
+        }
+        let [w, ty, tag, _] = *(t as *const Obj);
+        if ty != &raw mut ffi::PyLong_Type as u64 || tag != 8 || *(t as *const u32).add(6) != X {
+            return None;
+        }
+        // an object of our own must be as good as the interpreter's
+        let own = Box::into_raw(Box::new([w, ty, tag, X as u64 + 1])) as *mut ffi::PyObject;
+        ffi::Py_IncRef(own);
+        ffi::Py_IncRef(own);
+        ffi::Py_DecRef(own);
+        ffi::Py_DecRef(own);
+        ffi::Py_DecRef(own);
+        let ok = reads_immortal(own)
+            && *word(own) == w
+            && ffi::PyLong_AsLongLong(own) == X as i64 + 1
+            && ffi::PyObject_RichCompareBool(own, t, ffi::Py_GT) == 1
+            && ffi::PyErr_Occurred().is_null();
+        if !ok {
+            ffi::PyErr_Clear();
+            return None;
+        }
+        let bytes = ROOM * SIZE;
+        let base = std::alloc::alloc(std::alloc::Layout::from_size_align(bytes, 2 << 20).ok()?);
+        if base.is_null() {
+            return None;
+        }
+        crate::chunk_table::advise_hugepage(base, bytes);
+        Some(Made { pool: Pool { small, base: base as usize, len: 0 }, head: [w, ty, tag] })
+    }
+
+    /// The pool with the ints `0..n` in it, or `None` where that does not
+    /// work. The caller holds the GIL.
+    pub(super) fn grow(n: usize) -> Option<Pool> {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the GIL is held
+        let made = made.get_or_insert_with(|| unsafe { probe() }).as_mut()?;
+        if n > ROOM {
+            return None;
+        }
+        let Pool { small, base, len } = made.pool;
+        if n > len {
+            let [w, ty, tag] = made.head;
+            for i in len.max(SMALL)..n {
+                // SAFETY: `i < ROOM`, and nobody has a pointer to it yet
+                unsafe { (base as *mut Obj).add(i).write([w, ty, tag, i as u64]) };
+            }
+            made.pool.len = n;
+            AT_SMALL.store(small, Ordering::Relaxed);
+            AT_BASE.store(base, Ordering::Relaxed);
+            LEN.store(n, Ordering::Release);
+        }
+        Some(made.pool)
+    }
+
+    /// The pool as it is, if there is one.
+    #[inline]
+    pub(super) fn current() -> Option<Pool> {
+        let len = LEN.load(Ordering::Acquire);
+        (len != 0).then(|| Pool { small: AT_SMALL.load(Ordering::Relaxed), base: AT_BASE.load(Ordering::Relaxed), len })
+    }
+
+    impl Pool {
+        #[inline]
+        pub(super) fn len(self) -> usize {
+            self.len
+        }
+
+        /// Write the objects of `ids` to `dst`. There is nothing to count, so
+        /// this needs no GIL. False if an id is not in the pool: what was
+        /// written for ids from [`Self::len`] on is no object.
+        ///
+        /// # Safety
+        /// `dst` has room for `ids.len()` pointers.
+        #[inline]
+        pub(super) unsafe fn fill(self, ids: &[u32], dst: *mut *mut ffi::PyObject) -> bool {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx512f") {
+                    return self.fill_avx512(ids, dst);
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    return self.fill_avx2(ids, dst);
+                }
+            }
+            self.fill_any(ids, dst)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f")]
+        unsafe fn fill_avx512(self, ids: &[u32], dst: *mut *mut ffi::PyObject) -> bool {
+            self.fill_any(ids, dst)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn fill_avx2(self, ids: &[u32], dst: *mut *mut ffi::PyObject) -> bool {
+            self.fill_any(ids, dst)
+        }
+
+        #[inline(always)]
+        unsafe fn fill_any(self, ids: &[u32], dst: *mut *mut ffi::PyObject) -> bool {
+            // a mask rather than a choice of two fields, which the compiler
+            // would load one by one
+            let (base, other) = (self.base, self.small.wrapping_sub(self.base));
+            let mut top = 0u32;
+            for (i, &t) in ids.iter().enumerate() {
+                let from = base.wrapping_add(((t < SMALL as u32) as usize).wrapping_neg() & other);
+                *(dst as *mut usize).add(i) = from.wrapping_add(t as usize * SIZE);
+                top = top.max(t);
+            }
+            (top as usize) < self.len
+        }
+
+        /// Write the object of the small int `id` `n` times to `dst`.
+        ///
+        /// # Safety
+        /// `dst` has room for `n` pointers.
+        pub(super) unsafe fn fill_same(self, id: u8, dst: *mut *mut ffi::PyObject, n: usize) {
+            let p = self.small.wrapping_add(id as usize * SIZE);
+            for i in 0..n {
+                *(dst as *mut usize).add(i) = p;
+            }
+        }
+
+        /// Ids of the first of the `n` objects at `src`, up to the first one
+        /// that is not from the pool or a small int; returns how many.
+        ///
+        /// # Safety
+        /// `n` pointers to live objects at `src`, room for `n` ids at `dst`.
+        #[inline]
+        pub(super) unsafe fn read(self, src: *const *mut ffi::PyObject, n: usize, dst: *mut u32) -> usize {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx512f") {
+                    return self.read_avx512(src, n, dst);
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    return self.read_avx2(src, n, dst);
+                }
+            }
+            self.read_any(src, n, dst)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f")]
+        unsafe fn read_avx512(self, src: *const *mut ffi::PyObject, n: usize, dst: *mut u32) -> usize {
+            self.read_any(src, n, dst)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn read_avx2(self, src: *const *mut ffi::PyObject, n: usize, dst: *mut u32) -> usize {
+            self.read_any(src, n, dst)
+        }
+
+        #[inline(always)]
+        unsafe fn read_any(self, src: *const *mut ffi::PyObject, n: usize, dst: *mut u32) -> usize {
+            const STEP: usize = 16;
+            let src = src as *const usize;
+            let (base, small, len) = (self.base, self.small, self.len * SIZE);
+            let mut i = 0;
+            while i + STEP <= n {
+                // in arrays of its own, so that this becomes vector code
+                let p = (src.add(i) as *const [usize; STEP]).read_unaligned();
+                let mut ids = [0u32; STEP];
+                let mut miss = 0u64;
+                for k in 0..STEP {
+                    let (own, other) = (p[k].wrapping_sub(base), p[k].wrapping_sub(small));
+                    let at = if own < len { own } else { other };
+                    ids[k] = (at / SIZE) as u32;
+                    miss |= ((own >= len) & (other >= SMALL * SIZE)) as u64;
+                }
+                if miss != 0 {
+                    break;
+                }
+                (dst.add(i) as *mut [u32; STEP]).write_unaligned(ids);
+                i += STEP;
+            }
+            while i < n {
+                let p = *src.add(i);
+                let (own, other) = (p.wrapping_sub(base), p.wrapping_sub(small));
+                if own >= len && other >= SMALL * SIZE {
+                    break;
+                }
+                *dst.add(i) = ((if own < len { own } else { other }) / SIZE) as u32;
+                i += 1;
+            }
+            i
+        }
     }
 }
 
-/// Whether a token-id table holds only immortal ints (then filling a list
-/// needs no INCREF); false wherever the immortal pool is not compiled in.
-#[inline]
-fn table_is_immortal(table: &[Py<PyAny>]) -> bool {
-    #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
-    {
-        immortal_ints::table_is_immortal(table)
+#[cfg(not(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))))]
+mod int_pool {
+    use pyo3::ffi::PyObject;
+    /// there is none
+    #[derive(Clone, Copy)]
+    pub(super) enum Pool {}
+    pub(super) fn grow(_: usize) -> Option<Pool> {
+        None
     }
-    #[cfg(not(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))))]
-    {
-        let _ = table;
-        false
+    pub(super) fn current() -> Option<Pool> {
+        None
     }
+    impl Pool {
+        pub(super) fn len(self) -> usize {
+            match self {}
+        }
+        pub(super) unsafe fn fill(self, _: &[u32], _: *mut *mut PyObject) -> bool {
+            match self {}
+        }
+        pub(super) unsafe fn fill_same(self, _: u8, _: *mut *mut PyObject, _: usize) {
+            match self {}
+        }
+        pub(super) unsafe fn read(self, _: *const *mut PyObject, _: usize, _: *mut u32) -> usize {
+            match self {}
+        }
+    }
+}
+
+/// The int objects of the ids of a vocabulary.
+struct Ints {
+    pool: Option<int_pool::Pool>,
+    /// one per id if there is no pool
+    table: Vec<Py<PyAny>>,
 }
 
 /// Runtime-verified direct `PyLongObject` 1-digit fast reader for CPython 3.12+
@@ -411,22 +1092,76 @@ fn pylong_inline_ok(_py: Python<'_>) -> bool {
     false
 }
 
+/// The id that is item `i` of a list of `n`. `None` if it is no id, maybe with
+/// an exception set, or if the list has another length now: reading an object
+/// that is no `int` (a NumPy scalar, say) runs the code of its class.
+///
+/// # Safety
+/// The GIL is held, `list` is a list of `n > i` items, and the caller owns a
+/// reference to it.
+unsafe fn id_of_item(list: *mut pyo3::ffi::PyObject, n: usize, i: usize) -> Option<u32> {
+    use pyo3::ffi;
+    let item = ffi::PyList_GET_ITEM(list, i as ffi::Py_ssize_t);
+    let val = if ffi::PyLong_Check(item) != 0 {
+        ffi::PyLong_AsLongLong(item)
+    } else {
+        ffi::Py_INCREF(item);
+        let val = ffi::PyLong_AsLongLong(item);
+        ffi::Py_DECREF(item);
+        if ffi::PyList_GET_SIZE(list) as usize != n {
+            return None;
+        }
+        val
+    };
+    u32::try_from(val).ok()
+}
+
 /// Extract a plain Python `list[int]` into `dst` (writing `n` elements at `dst`,
 /// which must have capacity `>= n`), using the self-verified inline `PyLong`
 /// digit path with lookahead prefetching when available. Returns `true` on
 /// success or `false` on any non-u32 / non-int element (clearing no PyErr).
 #[inline]
+/// `extract_pylist_u32_into`'s inline path alone, with no C-API calls, so a
+/// worker thread may run it while the calling thread holds the GIL: false at
+/// the first item that is not an exact `int` in `0..2^30`.
+#[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+unsafe fn extract_pylist_u32_inline_only(list_ptr: *mut pyo3::ffi::PyObject, n: usize, dst: *mut u32) -> bool {
+    use pyo3::ffi;
+    let lt = &raw mut ffi::PyLong_Type;
+    let known = int_pool::current().map_or(0, |p| p.read((*(list_ptr as *mut ffi::PyListObject)).ob_item, n, dst));
+    for i in known..n {
+        if i + 16 < n {
+            chunk_table::prefetch(ffi::PyList_GET_ITEM(list_ptr, (i + 16) as ffi::Py_ssize_t) as *const u8);
+        }
+        let item = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+        if ffi::Py_TYPE(item) != lt {
+            return false;
+        }
+        let tag = *(item as *const usize).add(2) & !4usize;
+        if tag == 8 {
+            *dst.add(i) = *(item as *const u32).add(6);
+        } else if tag == 1 {
+            *dst.add(i) = 0;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe fn extract_pylist_u32_into(
     list_ptr: *mut pyo3::ffi::PyObject,
     n: usize,
     dst: *mut u32,
     inline_long: bool,
 ) -> bool {
-    use pyo3::ffi;
     #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
     if inline_long {
+        use pyo3::ffi;
         let lt = &raw mut ffi::PyLong_Type;
-        for i in 0..n {
+        // ids that `encode` returned; others need a look at the object
+        let known = int_pool::current().map_or(0, |p| p.read((*(list_ptr as *mut ffi::PyListObject)).ob_item, n, dst));
+        for i in known..n {
             if i + 16 < n {
                 let pf = ffi::PyList_GET_ITEM(list_ptr, (i + 16) as ffi::Py_ssize_t);
                 chunk_table::prefetch(pf as *const u8);
@@ -443,24 +1178,17 @@ unsafe fn extract_pylist_u32_into(
                     continue;
                 }
             }
-            let val = ffi::PyLong_AsLongLong(item);
-            if val < 0 || val > u32::MAX as i64 {
-                return false;
-            }
-            *dst.add(i) = val as u32;
+            let Some(id) = id_of_item(list_ptr, n, i) else { return false };
+            *dst.add(i) = id;
         }
-        return ffi::PyErr_Occurred().is_null();
+        return true;
     }
     let _ = inline_long;
     for i in 0..n {
-        let item = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
-        let val = ffi::PyLong_AsLongLong(item);
-        if val < 0 || val > u32::MAX as i64 {
-            return false;
-        }
-        *dst.add(i) = val as u32;
+        let Some(id) = id_of_item(list_ptr, n, i) else { return false };
+        *dst.add(i) = id;
     }
-    ffi::PyErr_Occurred().is_null()
+    true
 }
 
 /// RAII guard for a CPython `Py_buffer` acquired via `PyObject_GetBuffer`.
@@ -474,6 +1202,178 @@ impl Drop for PyBufGuard {
         if self.active {
             unsafe { pyo3::ffi::PyBuffer_Release(&mut self.view) };
         }
+    }
+}
+
+/// Borrowed rows of buffers from `Tokenizer::capped_chunks`.
+fn chunk_rows(chunks: &[(Vec<u32>, Vec<usize>)]) -> Vec<&[u32]> {
+    let mut rows = Vec::with_capacity(chunks.iter().map(|(_, ends)| ends.len()).sum());
+    for (ids, ends) in chunks {
+        let mut start = 0usize;
+        for &end in ends {
+            rows.push(&ids[start..end]);
+            start = end;
+        }
+    }
+    rows
+}
+
+/// Where rows of these lengths end, one after the other.
+fn row_ends(counts: Vec<usize>) -> Vec<usize> {
+    let mut end = 0usize;
+    let next = |c| {
+        end += c;
+        end
+    };
+    counts.into_iter().map(next).collect()
+}
+
+/// `numpy.ndarray`, for the method `who`.
+fn ndarray<'py>(py: Python<'py>, who: &str) -> PyResult<&'py Bound<'py, PyAny>> {
+    static NDARRAY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let missing = |_| PyValueError::new_err(format!("{who} requires numpy (pip install numpy)"));
+    NDARRAY.import(py, "numpy", "ndarray").map_err(missing)
+}
+
+/// A numpy array of this shape on `buf`, without a copy (the array keeps it alive).
+fn np_array<'py>(py: Python<'py>, who: &str, buf: TokenBuffer, shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    let dtype = match buf.owned {
+        Owned::U8(..) => intern!(py, "uint8"),
+        Owned::U16(..) => intern!(py, "uint16"),
+        Owned::U32(..) => intern!(py, "uint32"),
+        Owned::I64(..) => intern!(py, "int64"),
+    };
+    ndarray(py, who)?.call1((PyTuple::new(py, shape)?, dtype, Bound::new(py, buf)?))
+}
+
+/// All ids in one array, and where the rows begin (the last item: the end).
+fn flat_dict<'py>(py: Python<'py>, who: &str, data: TokenBuffer, counts: &[usize]) -> PyResult<Bound<'py, PyDict>> {
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
+    offsets.push(0i64);
+    let mut total = 0usize;
+    for &c in counts {
+        total += c;
+        offsets.push(total as i64);
+    }
+    let size = match data.owned {
+        Owned::U16(..) => 2,
+        _ => 4,
+    };
+    let n = data.bytes / size;
+    let out = PyDict::new(py);
+    out.set_item("data", np_array(py, who, data, &[n])?)?;
+    out.set_item("offsets", np_array(py, who, TokenBuffer::new_i64(offsets), &[counts.len() + 1])?)?;
+    Ok(out)
+}
+
+/// The item of a list that holds nothing but one `str`.
+fn only_str<'py>(texts: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    let list = texts.cast_exact::<PyList>().ok().filter(|l| l.len() == 1)?;
+    list.get_item(0).ok().filter(|x| x.is_exact_instance_of::<PyString>())
+}
+
+/// A tuple as a list, which the fast readers of ids take; anything else as it is.
+fn tuple_as_list<'py>(x: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+    match x.is_exact_instance_of::<PyTuple>().then(|| x.cast::<PyTuple>()) {
+        Some(Ok(t)) => t.to_list().into_any(),
+        _ => x.clone(),
+    }
+}
+
+/// The rows of a batch with one or two texts each, as a post-processor makes
+/// them: `parts[0]`, the first text, `parts[1]`, the second one, `parts[2]`.
+struct PairRows<'a> {
+    first: Vec<&'a [u32]>,
+    second: Vec<&'a [u32]>,
+    parts: [&'a [u32]; 3],
+    /// type ids of `parts[0]`, the first text, `parts[1]`, ...
+    kinds: &'a [u32],
+    /// length to fill up to, value, and whether at the start
+    pad: (usize, u32, bool),
+}
+
+impl PairRows<'_> {
+    fn len(&self, r: usize) -> usize {
+        self.parts.iter().map(|p| p.len()).sum::<usize>() + self.first[r].len() + self.second[r].len()
+    }
+
+    /// All rows, one after the other, as `row(out, r)` writes each one and with
+    /// `fill` up to the length `pad` asks for.
+    fn lay<T: Copy>(&self, fill: T, row: impl Fn(&mut Vec<T>, usize)) -> Vec<T> {
+        let (width, _, left) = self.pad;
+        let mut out = spare::vec((0..self.first.len()).map(|r| self.len(r).max(width)).sum()).0;
+        for r in 0..self.first.len() {
+            let gap = width.saturating_sub(self.len(r));
+            let (before, after) = if left { (gap, 0) } else { (0, gap) };
+            out.extend(std::iter::repeat_n(fill, before));
+            row(&mut out, r);
+            out.extend(std::iter::repeat_n(fill, after));
+        }
+        out
+    }
+
+    fn ids<T: Copy + From<u32>>(&self) -> Vec<T> {
+        self.lay(self.pad.1.into(), |out, r| {
+            for part in [self.parts[0], self.first[r], self.parts[1], self.second[r], self.parts[2]] {
+                out.extend(part.iter().map(|&t| T::from(t)));
+            }
+        })
+    }
+
+    fn mask<T: Copy + From<u32>>(&self) -> Vec<T> {
+        self.lay(0.into(), |out, r| out.extend(std::iter::repeat_n(T::from(1), self.len(r))))
+    }
+
+    fn type_ids<T: Copy + From<u32>>(&self) -> Vec<T> {
+        let (a, b) = (self.parts[0].len(), self.parts[0].len() + 1 + self.parts[1].len());
+        self.lay(0.into(), |out, r| {
+            for (k, &kind) in self.kinds.iter().enumerate() {
+                let n = if k == a { self.first[r].len() } else if k == b { self.second[r].len() } else { 1 };
+                out.extend(std::iter::repeat_n(T::from(kind), n));
+            }
+        })
+    }
+}
+
+/// One-dimensional integer arrays: where each one's items are, how many, and
+/// of which type. They stay in place while this lives.
+struct IntRows {
+    rows: Vec<(usize, usize, IntBufKind)>,
+    _held: Vec<PyBufGuard>,
+}
+
+impl IntRows {
+    /// The items of `list`; `None` if one of them is something else.
+    unsafe fn of(py: Python<'_>, list: *mut pyo3::ffi::PyObject) -> Option<Self> {
+        use pyo3::ffi;
+        let n = ffi::PyList_GET_SIZE(list) as usize;
+        let mut rows = Vec::with_capacity(n);
+        // (never grows: a `Py_buffer` may point into itself)
+        let mut held: Vec<PyBufGuard> = Vec::with_capacity(n);
+        for r in 0..n {
+            // (a class may have Python code for this, which may change the list)
+            if ffi::PyList_GET_SIZE(list) as usize != n {
+                return None;
+            }
+            let item = Bound::from_borrowed_ptr(py, ffi::PyList_GET_ITEM(list, r as ffi::Py_ssize_t));
+            let o = item.as_ptr();
+            if ffi::PyObject_CheckBuffer(o) == 0 {
+                return None;
+            }
+            held.push(PyBufGuard { view: std::mem::zeroed(), active: false });
+            let g = held.last_mut()?;
+            if ffi::PyObject_GetBuffer(o, &mut g.view, ffi::PyBUF_ND | ffi::PyBUF_STRIDES | ffi::PyBUF_FORMAT) != 0 {
+                ffi::PyErr_Clear();
+                return None;
+            }
+            g.active = true;
+            let v = &g.view;
+            if v.ndim != 1 || v.shape.is_null() || ffi::PyBuffer_IsContiguous(v, b'C' as std::os::raw::c_char) == 0 {
+                return None;
+            }
+            rows.push((v.buf as usize, *v.shape as usize, classify_int_buffer(v)?));
+        }
+        Some(Self { rows, _held: held })
     }
 }
 
@@ -1470,6 +2370,9 @@ struct Tokenizer {
     fast_pretok: FastPretok,
     singleton: [i32; 256],
     singleton_u32: [u32; 256],
+    /// byte tables of the many-words-at-once merge (`None`: not usable here)
+    #[cfg(target_arch = "x86_64")]
+    x16: Option<Box<bpe::x16::ByteTables>>,
     /// Optional end-of-word singleton table for BPE models with `end_of_word_suffix`
     /// (e.g. `</w>` in CLIP/SDXL/FLUX): applied to the final byte of each chunk.
     singleton_eow: Option<[i32; 256]>,
@@ -1483,6 +2386,12 @@ struct Tokenizer {
     /// symbol instead of 2-3 bytes (exact; see `build_char_fold`). `None` inside
     /// when the vocab is not eligible or nothing folds.
     char_fold: OnceLock<Option<CharFold>>,
+    /// Lazily built exact cut-point filter for long runs of 3-byte characters
+    /// (see `cut`); `None` inside when the vocab is not eligible.
+    cut: OnceLock<Option<cut::Cut3>>,
+    /// The same cut points for the vector pipeline.
+    #[cfg(target_arch = "x86_64")]
+    pair_cuts: OnceLock<Option<Box<cut::PairCuts>>>,
     // Decode: all token bytes in ONE contiguous arena (cache-friendly), indexed
     // by (offset, len) per token id — instead of a Vec<Vec<u8>> of scattered
     // heap allocations. Matches the C engine's vocab arena.
@@ -1538,6 +2447,7 @@ struct Tokenizer {
     special_lstrip: Vec<bool>, // absorb whitespace to the left of the match
     special_rstrip: Vec<bool>, // absorb whitespace to the right
     special_max_len: usize,    // max byte length among registered special tokens
+    special_cut: bool,         // a `block_cut` could be inside of a special token
     special_skip_mask: Vec<bool>, // token id -> true iff `special == true` in added_tokens
     whisper_ts_begin: u32,     // `<|0.00|>` token id for Whisper models, else u32::MAX
     whisper_sop_id: u32,       // `<|startofprev|>` token id for Whisper prompt stripping
@@ -1555,17 +2465,22 @@ struct Tokenizer {
     // Learned encodings too long for `learned`/`long_table` (> 31B or > 11 toks),
     // shared by all threads, behind the per-thread caches.
     spill: chunk_table::SpillMap,
+    // Which long chunks the cut path encoded are stored (on second sighting).
+    door: chunk_table::Doorkeeper,
     // Pre-built Python ints for every token id (lazily, under the GIL), so a
     // result list is filled with INCREF'd pointers instead of allocating a fresh
     // PyLong per token — the dominant cost of returning list[int].
-    int_table: OnceLock<Vec<Py<PyAny>>>,
+    int_table: OnceLock<Ints>,
     // Lazily built 16-byte inline decode table (zero startup cost if unused).
     decode_table: OnceLock<Vec<DecodeEntry>>,
+    wide_decode: OnceLock<WideDecode>,
+    /// tokens of non-Latin rows decoded without it
+    wide_toks: std::sync::atomic::AtomicUsize,
     // Compact metadata for AutoTokenizer so Python skips re-parsing tokenizer.json.
     auto_meta: AutoMeta,
 }
 
-/// Fast SIMD prefilter for `encode_special_one`: before invoking the Aho-Corasick
+/// Fast SIMD prefilter for `encode_special_into`: before invoking the Aho-Corasick
 /// automaton (which may hold 1,600+ patterns, e.g. Whisper's `<|0.00|>`..`<|30.00|>`),
 /// scan for a shared 2-byte prefix or 1..=3 possible first bytes using `memchr`.
 /// On plain text with no special tokens, this bypasses AC completely and runs the
@@ -1830,6 +2745,17 @@ struct PipeRec {
 #[derive(Default)]
 struct Scratch {
     out: Vec<u32>,
+    // buffers for the results of parallel tasks (`run_decoupled_tasks`)
+    task_out: Vec<Vec<u32>>,
+    task_counts: Vec<usize>,
+    // UCS2 text of a decoded row
+    units: Vec<u16>,
+    // state of the vector pipeline (`engine.rs`), and the tokens of the chunks
+    // it leaves to the scalar path
+    #[cfg(target_arch = "x86_64")]
+    engine: Option<Box<engine::Engine>>,
+    #[cfg(target_arch = "x86_64")]
+    side: Vec<u32>,
     chunk: Vec<u32>,
     // reusable scratch for the canonical merger (non-monotonic vocabularies).
     canon: bpe::CanonScratch,
@@ -1854,6 +2780,42 @@ struct Scratch {
     fold_seen: u32,
     // ASCII BPE misses before the fold table exists (see `fold_table`)
     fold_ascii: u32,
+    // long runs of 3-byte characters seen before the cut filter is built
+    cut_seen: u32,
+    /// Windows with kana or ideographs seen before `Tokenizer::pair_cuts` was built.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    cut_windows: u32,
+    // `emit_cut3`: piece ends (relative to the chunk) and the multi-character
+    // pieces' (lo, hi, learned slot address)
+    cuts: Vec<u32>,
+    piece_keys: Vec<(u64, u64, u64)>,
+    // running share of tested positions that were NOT cuts (x256; 0 at
+    // start, so new text gets tried) and a re-probe counter
+    cut_miss: u16,
+    cut_probe: u32,
+}
+
+impl Scratch {
+    /// Two buffers of up to 1 MiB stay with the thread.
+    fn keep_task_out(&mut self, mut bufs: Vec<Vec<u32>>) {
+        bufs.append(&mut self.task_out);
+        bufs.retain(|v| v.capacity() != 0 && v.capacity() <= 1 << 18);
+        bufs.truncate(2);
+        self.task_out = bufs;
+    }
+
+    /// Do not hold on to the buffers of an unusually long row.
+    fn trim_decode_buffers(&mut self) {
+        if self.out.capacity() > 1 << 18 {
+            self.out = Vec::new();
+        }
+        if self.utf8.capacity() > 1 << 21 {
+            self.utf8 = Vec::new();
+        }
+        if self.units.capacity() > 1 << 20 {
+            self.units = Vec::new();
+        }
+    }
 }
 
 thread_local! {
@@ -1901,29 +2863,44 @@ enum PyText {
     Wide(WideStr),
 }
 
-/// A Han letter in the basic CJK block ends before these punctuation
-/// characters in every BlockScan grammar. A following word may consume
-/// the punctuation as its prefix, so keep the punctuation on the right.
+/// In every BlockScan grammar a chunk that has a letter in it ends with the
+/// last letter (and mark) of a run: none has a pattern with a space or
+/// punctuation behind a letter. So a chunk starts between `left` and `right` if
+/// these are a letter of any script and a space, or one of the punctuation
+/// characters that Chinese and Japanese have in the place of a space. The next
+/// word may begin with that character, so it goes to the right. `next` is the
+/// character behind a space: only a single one counts, before a letter.
 #[inline]
-fn han_boundary(left: u32, right: u32) -> bool {
-    matches!(right, 0x3001 | 0x3002 | 0xff01 | 0xff0c | 0xff1f)
-        && (0x4e00..=0x9fff).contains(&left)
+fn letter_boundary(left: u32, right: u32, next: impl FnOnce() -> Option<u32>) -> bool {
+    let end = match right {
+        0x20 => next().is_some_and(unicode::is_letter),
+        _ => matches!(right, 0x3001 | 0x3002 | 0xff01 | 0xff0c | 0xff1f),
+    };
+    end && unicode::is_letter(left)
 }
 
-/// Bounded UTF-8 search. Both codepoints are exactly three bytes. Even
-/// unvalidated input must contain two complete characters at a cut.
-fn han_cut(b: &[u8], target: usize, lim: usize) -> Option<usize> {
+/// A [`letter_boundary`] in UTF-8, not far behind `target`. The characters at a
+/// cut are complete, also in input that was not checked yet. Without `punct`
+/// only spaces count: normalization changes the wide punctuation, but nothing
+/// ever joins with a space before it.
+fn letter_cut(b: &[u8], target: usize, lim: usize, punct: bool) -> Option<usize> {
+    let after = |p: usize| {
+        let part = &b[p..b.len().min(p + 4)];
+        let good = std::str::from_utf8(part).map_or_else(|e| e.valid_up_to(), str::len);
+        std::str::from_utf8(&part[..good]).ok()?.chars().next().map(u32::from)
+    };
+    let before = |p: usize| {
+        let lead = (p.saturating_sub(4)..p).rev().find(|&i| b[i] & 0xc0 != 0x80)?;
+        std::str::from_utf8(&b[lead..p]).ok()?.chars().next().map(u32::from)
+    };
     let end = lim.min(target + 256).min(b.len().saturating_sub(2));
-    (target.max(3)..end).find(|&p| {
-        if !matches!(b[p], 0xe3 | 0xef) {
-            return false;
-        }
-        let Ok(pair) = std::str::from_utf8(&b[p - 3..p + 3]) else { return false };
-        let mut chars = pair.chars();
-        match (chars.next(), chars.next()) {
-            (Some(l), Some(r)) => han_boundary(l as u32, r as u32),
-            _ => false,
-        }
+    (target.max(1)..end).find(|&p| {
+        let right = match b[p] {
+            b' ' => Some(0x20),
+            0xe3 | 0xef if punct => after(p),
+            _ => None,
+        };
+        right.is_some_and(|r| before(p).is_some_and(|l| letter_boundary(l, r, || after(p + 1))))
     })
 }
 
@@ -1941,8 +2918,8 @@ fn block_cut<T: Copy + Into<u32>>(u: &[T], target: usize, lim: usize) -> Option<
     let end = lim.min(target + 256).min(u.len().saturating_sub(2));
     for i in target..end {
         let cur = u[i].into();
-        // Fixed-width Python code units (u16 or u32).
-        if cur > 255 && han_boundary(u[i - 1].into(), cur) {
+        // Fixed-width Python code units (u16 or u32): each is a character.
+        if std::mem::size_of::<T>() > 1 && letter_boundary(u[i - 1].into(), cur, || Some(u[i + 1].into())) {
             return Some(i);
         }
         if cur < 128 && (cur as u8).is_ascii_alphabetic() {
@@ -1987,9 +2964,10 @@ struct WideStr {
 unsafe impl Send for WideStr {}
 unsafe impl Sync for WideStr {}
 
-impl<'a, 'py> FromPyObject<'a, 'py> for PyText {
-    type Error = PyErr;
-    fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+impl WideStr {
+    /// `obj` if it is a non-ASCII `str` without a UTF-8 copy.
+    #[inline]
+    fn of(obj: pyo3::Borrowed<'_, '_, PyAny>) -> Option<Self> {
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
         // SAFETY: CPython-layout accessors on an object checked to be a str.
         unsafe {
@@ -2011,17 +2989,113 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyText {
                     if compact_non_ascii
                         && (*(p as *mut ffi::PyCompactUnicodeObject)).utf8.is_null()
                     {
-                        return Ok(PyText::Wide(WideStr {
+                        return Some(WideStr {
                             _obj: obj.to_owned().unbind(),
                             kind: ffi::PyUnicode_KIND(p) as u8,
                             data,
                             len: ffi::PyUnicode_GET_LENGTH(p) as usize,
-                        }));
+                        });
                     }
                 }
             }
         }
-        Ok(PyText::Utf8(obj.extract()?))
+        #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
+        let _ = obj;
+        None
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PyText {
+    type Error = PyErr;
+    fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        match WideStr::of(obj) {
+            Some(w) => Ok(PyText::Wide(w)),
+            None => Ok(PyText::Utf8(obj.extract()?)),
+        }
+    }
+}
+
+/// The text of a single call as UTF-8. For a non-ASCII `str` CPython makes it
+/// one character at a time, which takes longer than half of an encode, and
+/// keeps the copy in the object. Here vector code writes it to a buffer that
+/// the thread uses again for the next call.
+enum Text<'a> {
+    Held(&'a str),
+    Own(Vec<u8>),
+    /// from `spare`
+    Long(Vec<u8>),
+}
+
+thread_local! {
+    static TEXT_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The text of `obj` if it is an ASCII `str`.
+#[inline]
+fn ascii_text<'a>(obj: pyo3::Borrowed<'a, '_, PyAny>) -> Option<&'a str> {
+    #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+    // SAFETY: CPython-layout accessors on an object checked to be a `str`, which
+    // does not change and lives as long as `'a`. Its text follows the short
+    // header only if it is ASCII.
+    unsafe {
+        use pyo3::ffi;
+        let p = obj.as_ptr();
+        if ffi::PyUnicode_CheckExact(p) != 0 {
+            let data = ffi::PyUnicode_DATA(p) as *const u8;
+            if (data as usize).wrapping_sub(p as usize) == std::mem::size_of::<ffi::PyASCIIObject>() {
+                return Some(std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, ffi::PyUnicode_GET_LENGTH(p) as usize)));
+            }
+        }
+    }
+    let _ = obj;
+    None
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Text<'a> {
+    type Error = PyErr;
+    #[inline]
+    fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Some(text) = ascii_text(obj) {
+            return Ok(Text::Held(text));
+        }
+        if let Some(wide) = WideStr::of(obj) {
+            if let Some(buf) = wide.long_utf8() {
+                return Ok(Text::Long(buf));
+            }
+            let mut text = Text::Own(TEXT_BUF.take());
+            if let Text::Own(buf) = &mut text {
+                buf.clear();
+                if wide.append_utf8(0, wide.len, buf).is_ok() {
+                    return Ok(text);
+                }
+            }
+            // a lone surrogate: CPython has the exception for it
+        }
+        Ok(Text::Held(obj.extract()?))
+    }
+}
+
+impl std::ops::Deref for Text<'_> {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        match self {
+            Text::Held(t) => t,
+            // SAFETY: written by `append_utf8` or `long_utf8`
+            Text::Own(buf) | Text::Long(buf) => unsafe { std::str::from_utf8_unchecked(buf) },
+        }
+    }
+}
+
+impl Drop for Text<'_> {
+    fn drop(&mut self) {
+        match self {
+            Text::Own(buf) if buf.capacity() <= 1 << 20 => {
+                let _ = TEXT_BUF.try_with(|b| b.set(std::mem::take(buf)));
+            }
+            Text::Long(buf) => spare::keep(std::mem::take(buf)),
+            _ => {}
+        }
     }
 }
 
@@ -2052,7 +3126,7 @@ impl WideStr {
     unsafe fn write_utf8(&self, lo: usize, hi: usize, dst: *mut u8) -> Result<usize, usize> {
         match self.kind {
             1 => units_to_utf8(&std::slice::from_raw_parts(self.data, self.len)[lo..hi], dst),
-            2 => units_to_utf8(&std::slice::from_raw_parts(self.data as *const u16, self.len)[lo..hi], dst),
+            2 => ucs2_to_utf8_ptr(&std::slice::from_raw_parts(self.data as *const u16, self.len)[lo..hi], dst),
             _ => ucs4_to_utf8_ptr(&std::slice::from_raw_parts(self.data as *const u32, self.len)[lo..hi], dst),
         }
         .map_err(|i| lo + i)
@@ -2082,6 +3156,55 @@ impl WideStr {
                 }
             }
         }
+    }
+
+    /// The UTF-8 of a string that is long enough to be encoded by several threads,
+    /// in memory from `spare`. `None` for a shorter one, or if there is a lone
+    /// surrogate.
+    ///
+    /// The threads that encoded the last text still have this memory in their
+    /// caches, and a CPU with several L3 caches needs 20 ns to get one line of it
+    /// back. So this thread makes the text in small parts and copies them past
+    /// the caches. (It does not call the others: they would do the same to the
+    /// memory of the string, which Python uses again for the next objects.)
+    fn long_utf8(&self) -> Option<Vec<u8>> {
+        if self.len < SPLIT_MIN / 4 {
+            return None;
+        }
+        // most strings of this length are too short: a few characters show it
+        const SOME: usize = 64;
+        let some: usize = (0..SOME).map(|k| k * (self.len / SOME)).map(|i| self.utf8_len(i, i + 1)).sum();
+        if self.len / SOME * some < SPLIT_MIN / 8 * 7 {
+            return None;
+        }
+        let total = self.utf8_len(0, self.len);
+        if total < SPLIT_MIN {
+            return None;
+        }
+        let mut out: Vec<u8> = spare::vec(total).0;
+        #[cfg(not(target_arch = "x86_64"))]
+        // SAFETY: there is room for `total` bytes
+        let len = unsafe { self.write_utf8(0, self.len, out.as_mut_ptr()) }.ok()?;
+        #[cfg(target_arch = "x86_64")]
+        let len = {
+            const PART: usize = 1 << 13;
+            let (mut len, mut part) = (0, Vec::with_capacity(4 * PART));
+            for lo in (0..self.len).step_by(PART) {
+                let hi = (lo + PART).min(self.len);
+                self.append_utf8(lo, hi, &mut part).ok()?;
+                // whole cache lines; the rest goes with the next part
+                let n = if hi < self.len { part.len() & !63 } else { part.len() };
+                // SAFETY: `total` bytes in all
+                unsafe { utf8_simd::copy_past_caches(&part[..n], out.as_mut_ptr().add(len)) };
+                len += n;
+                part.drain(..n);
+            }
+            len
+        };
+        assert_eq!(len, total);
+        // SAFETY: written just now
+        unsafe { out.set_len(len) };
+        Some(out)
     }
 
     /// Exact BlockScan chunk boundaries in native code units. Only used
@@ -2452,7 +3575,9 @@ fn texts_as_src_stream<'a>(items: &'a [TextArg]) -> Vec<Src<'a>> {
 /// Avoids PyO3's 48-byte `TextArg`, generic `PyIter_Next`, and per-item C-API
 /// overhead on compact ASCII / cached UTF-8 `str` and `bytes` lists.
 const FAST_TAG_SHIFT: u32 = 61;
-const FAST_LEN_MASK: usize = (1usize << FAST_TAG_SHIFT) - 1;
+/// not ASCII, but it looks as if most of it is (see [`FastItem::new`])
+const FAST_LIGHT: usize = 1 << 60;
+const FAST_LEN_MASK: usize = FAST_LIGHT - 1;
 const FAST_ASCII: usize = 0; // compact PyASCIIObject — guaranteed pure ASCII
 const FAST_UTF8: usize = 1;  // compact PyCompactUnicodeObject with cached UTF-8
 const FAST_RAW: usize = 2;   // PyBytesObject (unvalidated UTF-8)
@@ -2480,6 +3605,35 @@ impl FastItem {
     fn tag(self) -> usize {
         self.len_tag >> FAST_TAG_SHIFT
     }
+    /// The text of `obj` in `len` units at `ptr`. With `look`, the first ones
+    /// decide whether it is mostly ASCII: a single curly quote makes Python
+    /// store all of an English text in 2 bytes per character.
+    ///
+    /// # Safety
+    /// As the type says; `obj` is a new reference.
+    #[cfg_attr(not(Py_3_12), allow(dead_code))]
+    #[inline]
+    unsafe fn new(obj: *mut pyo3::ffi::PyObject, ptr: *const u8, len: usize, tag: usize, look: bool) -> Self {
+        unsafe fn light<T: Copy + Into<u32>>(p: *const T) -> bool {
+            (0..32).map(|i| ((*p.add(i)).into() >= 0x80) as u32).sum::<u32>() <= 8
+        }
+        let light = look
+            && len >= 32
+            && match tag {
+                FAST_UTF8 | FAST_RAW => light(ptr),
+                FAST_WIDE2 => light(ptr as *const u16),
+                FAST_WIDE4 => light(ptr as *const u32),
+                _ => false,
+            };
+        FastItem { obj, ptr, len_tag: len | tag << FAST_TAG_SHIFT | if light { FAST_LIGHT } else { 0 } }
+    }
+    /// About how long it takes to encode the first `lim` units, in bytes of
+    /// ASCII: a Chinese or Russian character is as much work as 3 to 5 of them.
+    #[inline(always)]
+    fn work(self, lim: usize) -> usize {
+        let each = if self.len_tag & FAST_LIGHT != 0 { 1 } else { [1, 2, 2, 2, 4, 4, 4, 4][self.tag() & 7] };
+        self.len().min(lim) * each
+    }
     #[inline(always)]
     fn append_wide_utf8(self, dst: &mut Vec<u8>) -> Result<(), usize> {
         let count = self.len();
@@ -2498,6 +3652,38 @@ impl FastItem {
                 _ => {
                     ucs4_to_utf8_append(std::slice::from_raw_parts(self.ptr as *const u32, count), dst)
                 }
+            }
+        }
+    }
+
+    /// For the first `cap` tokens of a long wide text: how many units of it to
+    /// convert, up to a place where a word always begins ([`block_cut`], or only
+    /// spaces between letters). So the tokens of this part are the first ones of
+    /// the text. `None` if that is most of it, or if the rest has a surrogate,
+    /// which is an error even there.
+    fn head(self, cap: usize, spaces: bool) -> Option<usize> {
+        fn find<T: Copy + Into<u32>>(u: &[T], cap: usize, spaces: bool) -> Option<usize> {
+            // a Chinese character is about one token, 4 to 6 other letters are one
+            let dense = u.len() > 64 && u[..64].iter().filter(|&&c| c.into() >= 0x2E80).count() > 20;
+            let target = cap.saturating_mul(if dense { 2 } else { 6 }).saturating_add(128);
+            if u.len() < target.saturating_add(512) {
+                return None;
+            }
+            let cut = if spaces {
+                (target..target + 256).find(|&i| u[i].into() == 0x20 && letter_boundary(u[i - 1].into(), 0x20, || Some(u[i + 1].into())))
+            } else {
+                block_cut(u, target, u.len())
+            }?;
+            let bad = |part: &[T]| part.iter().fold(false, |bad, &c| bad | (c.into() & 0xFFFF_F800 == 0xD800));
+            (std::mem::size_of::<T>() == 1 || !u[cut..].chunks(256).any(bad)).then_some(cut)
+        }
+        // SAFETY: as the type says
+        unsafe {
+            match self.tag() {
+                FAST_WIDE1 => find(std::slice::from_raw_parts(self.ptr, self.len()), cap, spaces),
+                FAST_WIDE2 => find(std::slice::from_raw_parts(self.ptr as *const u16, self.len()), cap, spaces),
+                FAST_WIDE4 => find(std::slice::from_raw_parts(self.ptr as *const u32, self.len()), cap, spaces),
+                _ => None,
             }
         }
     }
@@ -2531,9 +3717,22 @@ impl FastItem {
 struct FastBatch<'py> {
     items: Vec<FastItem>,
     total_len: usize,
+    /// see [`FastItem::work`]
+    work: usize,
     max_len: usize,
     has_bytes: bool,
     _py: Python<'py>,
+}
+
+impl FastBatch<'_> {
+    #[cfg_attr(not(Py_3_12), allow(dead_code))]
+    #[inline(always)]
+    fn push(&mut self, it: FastItem) {
+        self.items.push(it);
+        self.total_len += it.len();
+        self.work += it.work(usize::MAX);
+        self.max_len = self.max_len.max(it.len());
+    }
 }
 
 impl Drop for FastBatch<'_> {
@@ -2563,9 +3762,12 @@ fn try_extract_fast_batch<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> Opti
         } else {
             return None;
         };
+        // more text than this gets several threads anyway
+        const LOOK: usize = 1 << 18;
         let mut batch = FastBatch {
             items: Vec::with_capacity(n),
             total_len: 0,
+            work: 0,
             max_len: 0,
             has_bytes: false,
             _py: py,
@@ -2587,11 +3789,7 @@ fn try_extract_fast_batch<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> Opti
                         return None;
                     }
                     ffi::Py_INCREF(p);
-                    batch.items.push(FastItem { obj: p, ptr: data, len_tag: len });
-                    batch.total_len += len;
-                    if len > batch.max_len {
-                        batch.max_len = len;
-                    }
+                    batch.push(FastItem::new(p, data, len, FAST_ASCII, false));
                 } else if diff == compact_off {
                     let c = p as *const ffi::PyCompactUnicodeObject;
                     if !(*c).utf8.is_null() {
@@ -2600,15 +3798,7 @@ fn try_extract_fast_batch<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> Opti
                             return None;
                         }
                         ffi::Py_INCREF(p);
-                        batch.items.push(FastItem {
-                            obj: p,
-                            ptr: (*c).utf8 as *const u8,
-                            len_tag: len | (FAST_UTF8 << FAST_TAG_SHIFT),
-                        });
-                        batch.total_len += len;
-                        if len > batch.max_len {
-                            batch.max_len = len;
-                        }
+                        batch.push(FastItem::new(p, (*c).utf8 as *const u8, len, FAST_UTF8, batch.total_len < LOOK));
                     } else {
                         let len = ffi::PyUnicode_GET_LENGTH(p) as usize;
                         if len > FAST_LEN_MASK {
@@ -2621,15 +3811,7 @@ fn try_extract_fast_batch<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> Opti
                             _ => return None,
                         };
                         ffi::Py_INCREF(p);
-                        batch.items.push(FastItem {
-                            obj: p,
-                            ptr: data,
-                            len_tag: len | (tag << FAST_TAG_SHIFT),
-                        });
-                        batch.total_len += len;
-                        if len > batch.max_len {
-                            batch.max_len = len;
-                        }
+                        batch.push(FastItem::new(p, data, len, tag, batch.total_len < LOOK));
                     }
                 } else {
                     return None;
@@ -2642,15 +3824,7 @@ fn try_extract_fast_batch<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> Opti
                 let ptr = ffi::PyBytes_AS_STRING(p) as *const u8;
                 ffi::Py_INCREF(p);
                 batch.has_bytes = true;
-                batch.items.push(FastItem {
-                    obj: p,
-                    ptr,
-                    len_tag: len | (FAST_RAW << FAST_TAG_SHIFT),
-                });
-                batch.total_len += len;
-                if len > batch.max_len {
-                    batch.max_len = len;
-                }
+                batch.push(FastItem::new(p, ptr, len, FAST_RAW, batch.total_len < LOOK));
             } else {
                 return None;
             }
@@ -2815,10 +3989,10 @@ impl Drop for TokenBuffer {
         // SAFETY: the raw parts came from a Vec of that element type we own.
         unsafe {
             match self.owned {
-                Owned::U8(p, l, c) => drop(Vec::from_raw_parts(p, l, c)),
-                Owned::U16(p, l, c) => drop(Vec::from_raw_parts(p, l, c)),
-                Owned::U32(p, l, c) => drop(Vec::from_raw_parts(p, l, c)),
-                Owned::I64(p, l, c) => drop(Vec::from_raw_parts(p, l, c)),
+                Owned::U8(p, l, c) => spare::keep(Vec::from_raw_parts(p, l, c)),
+                Owned::U16(p, l, c) => spare::keep(Vec::from_raw_parts(p, l, c)),
+                Owned::U32(p, l, c) => spare::keep(Vec::from_raw_parts(p, l, c)),
+                Owned::I64(p, l, c) => spare::keep(Vec::from_raw_parts(p, l, c)),
             }
         }
     }
@@ -2881,10 +4055,62 @@ impl TokenBuffer {
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Tokenizer {
-    /// Map `f` over `items` in parallel, sizing rayon tasks by WORK (each task
-    /// gets ~MIN_TASK_BYTES of `weight`) so cheap per-item work doesn't over-split
-    /// — the same workload-independent rule used by encode_ordinary_batch. Falls
-    /// back to serial for 1 thread / a failed pool. Used by all *_batch methods.
+    /// `task(range)` for parts of `0..n` of about the same `weight` (bytes of
+    /// work), on several threads. One part for one thread or little work.
+    fn par_ranges(&self, num_threads: usize, n: usize, weight: impl Fn(usize) -> usize, task: impl Fn(std::ops::Range<usize>) + Sync) {
+        const TASK_MIN: usize = 4096;
+        const PAR_MIN_BYTES: usize = 65_536;
+        let total: usize = if num_threads == 1 || n <= 1 { 0 } else { (0..n).map(&weight).sum() };
+        if total < PAR_MIN_BYTES || !parallel_ok() {
+            return task(0..n);
+        }
+        let nt = Self::threads_for(num_threads);
+        let unit = (total / (nt * 16)).max(TASK_MIN);
+        let mut tasks = Vec::with_capacity(total / unit + 2);
+        let (mut lo, mut acc) = (0, 0);
+        for i in 0..n {
+            acc += weight(i).max(1);
+            if acc >= unit || i + 1 == n {
+                tasks.push(lo..i + 1);
+                (lo, acc) = (i + 1, 0);
+            }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        Self::on_threads(num_threads, nt, tasks.len(), || {
+            while let Some(range) = tasks.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                task(range.clone());
+            }
+        });
+    }
+
+    /// `fill(r, row, row)` for the `rows` rows, `width` long, of two matrices
+    /// in the unused capacity of `a` and `b`.
+    fn fill_rows<A: Send, B: Send>(
+        &self,
+        num_threads: usize,
+        rows: usize,
+        width: usize,
+        a: &mut Vec<A>,
+        b: &mut Vec<B>,
+        fill: impl Fn(usize, &mut [std::mem::MaybeUninit<A>], &mut [std::mem::MaybeUninit<B>]) + Sync,
+    ) {
+        let (a, b) = (&mut a.spare_capacity_mut()[..rows * width], &mut b.spare_capacity_mut()[..rows * width]);
+        let (a, b) = (Slots(a.as_mut_ptr()), Slots(b.as_mut_ptr()));
+        // filling is about ten times as fast as encoding
+        let weight = width * (std::mem::size_of::<A>() + std::mem::size_of::<B>()) / 8;
+        self.par_ranges(num_threads, rows, |_| weight, |range| {
+            for r in range {
+                // SAFETY: inside the two slices; no other task has row `r`
+                unsafe {
+                    let a = std::slice::from_raw_parts_mut(a.at(r * width), width);
+                    let b = std::slice::from_raw_parts_mut(b.at(r * width), width);
+                    fill(r, a, b);
+                }
+            }
+        });
+    }
+
+    /// Map `f` over `items` with `par_ranges`. Used by all *_batch methods.
     fn par_over<T: Sync, R: Send>(
         &self,
         num_threads: usize,
@@ -2892,33 +4118,17 @@ impl Tokenizer {
         weight: impl Fn(&T) -> usize + Sync,
         f: impl Fn(&T) -> R + Sync,
     ) -> Vec<R> {
-        const MIN_TASK_BYTES: usize = 4096;
-        const PAR_MIN_BYTES: usize = 65_536;
-        let nt = if num_threads == 0 { 0 } else { num_threads.min(1024) };
-        if nt == 1 || items.len() <= 1 || !parallel_ok() {
-            return items.iter().map(f).collect();
-        }
-        let total: usize = items.iter().map(&weight).sum();
-        if total < PAR_MIN_BYTES {
-            return items.iter().map(f).collect();
-        }
-        let avg = (total / items.len().max(1)).max(1);
-        let min_len = (MIN_TASK_BYTES / avg).max(1);
-        let run = || {
-            items
-                .par_iter()
-                .with_min_len(min_len)
-                .map(&f)
-                .collect::<Vec<R>>()
-        };
-        if nt == 0 {
-            run()
-        } else {
-            match fixed_pool(nt) {
-                Some(pool) => pool.install(run),
-                None => run(),
+        let mut out: Vec<R> = Vec::with_capacity(items.len());
+        let to = Slots(out.as_mut_ptr());
+        self.par_ranges(num_threads, items.len(), |i| weight(&items[i]), |range| {
+            for i in range {
+                // SAFETY: within the capacity; no other task has item `i`
+                unsafe { to.at(i).write(f(&items[i])) };
             }
-        }
+        });
+        // SAFETY: the ranges cover all items, and all are done
+        unsafe { out.set_len(items.len()) };
+        out
     }
 
     /// `par_over` for `str` batch items; `wide` = `wide_texts(texts)`.
@@ -2927,20 +4137,17 @@ impl Tokenizer {
         self.par_over(num_threads, &views, |t| t.len(), |t| f(t))
     }
 
-    /// Inputs shorter than this are encoded without releasing the GIL: for a
-    /// short string the detach/re-attach round trip costs more than the encode.
-    const DETACH_MIN: usize = 2048;
+    /// Bytes of text from which on a call gives up the GIL. Getting it back
+    /// costs several microseconds if other threads want it too, as much as
+    /// encoding 4 to 8 KB, and up to CPython's switch interval of 5 ms if one of
+    /// them runs Python code all the time.
+    const DETACH_MIN: usize = 8192;
 
-    fn ints<'py>(&self, py: Python<'py>) -> &Vec<Py<PyAny>> {
+    fn ints(&self, py: Python<'_>) -> &Ints {
         self.int_table.get_or_init(|| {
-            #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
-            if let Some(ptrs) = immortal_ints::table(self.vocab_size) {
-                // SAFETY: live immortal ints; the borrowed INCREF is a no-op on them.
-                return ptrs.into_iter().map(|p| unsafe { Bound::from_borrowed_ptr(py, p) }.unbind()).collect();
-            }
-            (0..self.vocab_size as u64)
-                .map(|i| i.into_pyobject(py).unwrap().into_any().unbind())
-                .collect()
+            let pool = int_pool::grow(self.vocab_size);
+            let n = if pool.is_some() { 0 } else { self.vocab_size as u64 };
+            Ints { pool, table: (0..n).map(|i| i.into_pyobject(py).unwrap().into_any().unbind()).collect() }
         })
     }
 
@@ -2953,6 +4160,59 @@ impl Tokenizer {
         (pyo3::ffi::PyLong_FromUnsignedLong(t as _) as usize) | 1
     }
 
+    /// `list[list[int]]` for `rows`, filled in parallel (pointers into the pool
+    /// stored in fresh, untracked lists, GIL released). Ids outside the pool
+    /// (rare) are filled afterwards under the GIL.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    fn rows_to_pylists_par<'py>(&self, py: Python<'py>, pool: int_pool::Pool, rows: &[&[u32]], num_threads: usize) -> Bound<'py, PyList> {
+        use pyo3::ffi;
+        // SAFETY: every list is new and private until it is put into `outer`;
+        // each slot is written exactly once (an owned ref: the ints are
+        // immortal, so no refcount changes, which keeps the fill thread-safe).
+        unsafe {
+            let lists: Vec<usize> = rows
+                .iter()
+                .map(|r| {
+                    let l = ffi::PyList_New(r.len() as ffi::Py_ssize_t);
+                    assert!(!l.is_null(), "list alloc");
+                    untrack_int_list(l);
+                    l as usize
+                })
+                .collect();
+            let idx: Vec<usize> = (0..rows.len()).collect();
+            let done: Vec<bool> = py.detach(|| {
+                self.par_over(num_threads, &idx, |&i| rows[i].len() * 8, |&i| pool.fill(rows[i], (*(lists[i] as *mut ffi::PyListObject)).ob_item))
+            });
+            for (i, _) in done.iter().enumerate().filter(|(_, &d)| !d) {
+                Self::fill_outside(pool, rows[i], (*(lists[i] as *mut ffi::PyListObject)).ob_item);
+            }
+            let outer = ffi::PyList_New(rows.len() as ffi::Py_ssize_t);
+            assert!(!outer.is_null(), "list alloc");
+            for (i, &l) in lists.iter().enumerate() {
+                ffi::PyList_SET_ITEM(outer, i as ffi::Py_ssize_t, l as *mut ffi::PyObject);
+            }
+            Bound::from_owned_ptr(py, outer).cast_into_unchecked()
+        }
+    }
+
+    /// The ids that [`int_pool::Pool::fill`] could not do: ordinary ints.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    #[cold]
+    unsafe fn fill_outside(pool: int_pool::Pool, ids: &[u32], dst: *mut *mut pyo3::ffi::PyObject) {
+        for (i, &t) in ids.iter().enumerate().filter(|(_, &t)| t as usize >= pool.len()) {
+            let p = pyo3::ffi::PyLong_FromUnsignedLong(t as _);
+            assert!(!p.is_null(), "int alloc");
+            *dst.add(i) = p;
+        }
+    }
+
+    /// Whether `rows_to_pylists_par` applies.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    fn par_lists_ok(&self, ntoks: usize, nrows: usize, num_threads: usize) -> bool {
+        const PAR_LISTS_MIN_TOKS: usize = 1 << 16;
+        num_threads != 1 && nrows > 1 && ntoks >= PAR_LISTS_MIN_TOKS && parallel_ok()
+    }
+
     /// Fill `list[base_idx .. base_idx + ids.len()]` with owned `PyLong` refs
     /// from `table` using a 2-stage 16-slot software-prefetched ring:
     /// - Stage 0 (`i + 32`): prefetch `&table[ids[i + 32]]`
@@ -2963,7 +4223,7 @@ impl Tokenizer {
     ///   + direct store into hoisted `ob_item[i]`.
     #[inline]
     unsafe fn fill_pylist_prefetched(
-        table: &[Py<PyAny>],
+        ints: &Ints,
         ids: &[u32],
         list: *mut pyo3::ffi::PyObject,
         base_idx: usize,
@@ -2973,26 +4233,18 @@ impl Tokenizer {
         if n == 0 {
             return;
         }
-        let tlen = table.len();
-        let tp = table.as_ptr();
-        let ip = ids.as_ptr();
         #[cfg(not(any(PyPy, GraalPy)))]
         let ob_item = (*(list as *mut ffi::PyListObject)).ob_item.add(base_idx);
-
-        // Immortal table: INCREF is a no-op there, so skip it (and the read of
-        // every int's refcount it implies): a plain pointer copy.
         #[cfg(not(any(PyPy, GraalPy)))]
-        if table_is_immortal(table) {
-            for i in 0..n {
-                let t = *ip.add(i) as usize;
-                *ob_item.add(i) = if t < tlen {
-                    (*tp.add(t)).as_ptr()
-                } else {
-                    ffi::PyLong_FromUnsignedLong(t as _)
-                };
+        if let Some(pool) = ints.pool {
+            if !pool.fill(ids, ob_item) {
+                Self::fill_outside(pool, ids, ob_item);
             }
             return;
         }
+        let tlen = ints.table.len();
+        let tp = ints.table.as_ptr();
+        let ip = ids.as_ptr();
 
         #[inline(always)]
         unsafe fn write_item(
@@ -3091,9 +4343,43 @@ impl Tokenizer {
         }
     }
 
+    /// `list[int]` of `n` items that `fill` writes.
+    ///
+    /// # Safety
+    /// `fill` writes `n` owned references and runs no Python code.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    #[inline]
+    unsafe fn new_int_list<'py>(py: Python<'py>, n: usize, fill: impl FnOnce(*mut *mut pyo3::ffi::PyObject)) -> Bound<'py, PyList> {
+        use pyo3::ffi;
+        let list = ffi::PyList_New(n as ffi::Py_ssize_t);
+        assert!(!list.is_null(), "list alloc");
+        untrack_int_list(list);
+        if n != 0 {
+            fill((*(list as *mut ffi::PyListObject)).ob_item);
+        }
+        Bound::from_owned_ptr(py, list).cast_into_unchecked()
+    }
+
+    /// Write the objects of `ids` to `to`.
+    ///
+    /// # Safety
+    /// Room for them at `to`; the GIL is held.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    #[inline]
+    unsafe fn fill_ids(pool: int_pool::Pool, ids: &[u32], to: *mut *mut pyo3::ffi::PyObject) {
+        if !pool.fill(ids, to) {
+            Self::fill_outside(pool, ids, to);
+        }
+    }
+
     /// `ids` -> Python list[int], reusing the pre-built int objects.
     fn to_pylist<'py>(&self, py: Python<'py>, ids: &[u32]) -> Bound<'py, PyList> {
-        let table = self.ints(py);
+        let ints = self.ints(py);
+        #[cfg(not(any(PyPy, GraalPy)))]
+        if let Some(pool) = ints.pool {
+            // SAFETY: `fill_ids` writes `ids.len()` references
+            return unsafe { Self::new_int_list(py, ids.len(), |to| Self::fill_ids(pool, ids, to)) };
+        }
         // SAFETY: PyList_New(n) returns a new list with n NULL slots, each of which
         // we fill exactly once with an owned reference (PyList_SET_ITEM steals it).
         unsafe {
@@ -3101,17 +4387,27 @@ impl Tokenizer {
             if list.is_null() {
                 return PyList::new(py, ids).expect("list alloc");
             }
-            Self::fill_pylist_prefetched(table, ids, list, 0);
+            untrack_int_list(list);
+            Self::fill_pylist_prefetched(ints, ids, list, 0);
             Bound::from_owned_ptr(py, list).cast_into_unchecked()
         }
     }
 
     /// Python list-of-lists from one contiguous token buffer + per-doc counts.
-    fn data_to_pylists<'py>(&self, py: Python<'py>, data: &[u32], doc_counts: &[usize]) -> Bound<'py, PyList> {
-        let table = self.ints(py);
-        let imm = table_is_immortal(table);
-        let tlen = table.len();
-        let tp = table.as_ptr();
+    fn data_to_pylists<'py>(&self, py: Python<'py>, data: &[u32], doc_counts: &[usize], num_threads: usize) -> Bound<'py, PyList> {
+        let ints = self.ints(py);
+        #[cfg(not(any(PyPy, GraalPy)))]
+        if let Some(pool) = ints.pool.filter(|_| self.par_lists_ok(data.len(), doc_counts.len(), num_threads)) {
+            let mut rows = Vec::with_capacity(doc_counts.len());
+            let mut off = 0usize;
+            for &c in doc_counts {
+                rows.push(&data[off..off + c]);
+                off += c;
+            }
+            return self.rows_to_pylists_par(py, pool, &rows, num_threads);
+        }
+        let tlen = ints.table.len();
+        let tp = ints.table.as_ptr();
         let dlen = data.len();
         let mut off = 0usize;
         // SAFETY: each new list's slots are filled exactly once with owned refs.
@@ -3121,8 +4417,9 @@ impl Tokenizer {
             for (d, &c) in doc_counts.iter().enumerate() {
                 let inner = pyo3::ffi::PyList_New(c as pyo3::ffi::Py_ssize_t);
                 assert!(!inner.is_null(), "list alloc");
-                if c >= 24 || imm {
-                    Self::fill_pylist_prefetched(table, &data[off..off + c], inner, 0);
+                untrack_int_list(inner);
+                if c >= 24 || ints.pool.is_some() {
+                    Self::fill_pylist_prefetched(ints, &data[off..off + c], inner, 0);
                 } else {
                     for k in 0..c {
                         let gi = off + k;
@@ -3156,12 +4453,24 @@ impl Tokenizer {
         &self,
         py: Python<'py>,
         chunks: &[(Vec<u32>, Vec<usize>)],
+        num_threads: usize,
     ) -> Bound<'py, PyList> {
         let nrows: usize = chunks.iter().map(|(_, e)| e.len()).sum();
-        let table = self.ints(py);
-        let imm = table_is_immortal(table);
-        let tlen = table.len();
-        let tp = table.as_ptr();
+        let ints = self.ints(py);
+        #[cfg(not(any(PyPy, GraalPy)))]
+        if let Some(pool) = ints.pool.filter(|_| self.par_lists_ok(chunks.iter().map(|(d, _)| d.len()).sum(), nrows, num_threads)) {
+            let mut rows = Vec::with_capacity(nrows);
+            for (data, ends) in chunks {
+                let mut off = 0usize;
+                for &end in ends {
+                    rows.push(&data[off..end]);
+                    off = end;
+                }
+            }
+            return self.rows_to_pylists_par(py, pool, &rows, num_threads);
+        }
+        let tlen = ints.table.len();
+        let tp = ints.table.as_ptr();
         // SAFETY: each new list's slots are filled exactly once with owned refs.
         unsafe {
             let outer = pyo3::ffi::PyList_New(nrows as pyo3::ffi::Py_ssize_t);
@@ -3174,8 +4483,9 @@ impl Tokenizer {
                     let c = end - off;
                     let inner = pyo3::ffi::PyList_New(c as pyo3::ffi::Py_ssize_t);
                     assert!(!inner.is_null(), "list alloc");
-                    if c >= 24 || imm {
-                        Self::fill_pylist_prefetched(table, &data[off..end], inner, 0);
+                    untrack_int_list(inner);
+                    if c >= 24 || ints.pool.is_some() {
+                        Self::fill_pylist_prefetched(ints, &data[off..end], inner, 0);
                     } else {
                         for k in 0..c {
                             let gi = off + k;
@@ -3398,9 +4708,11 @@ impl Tokenizer {
             let skip = self.special_skip_mask.as_slice();
             for (ti, &(off, len)) in self.byte_span.iter().enumerate() {
                 let (off_u, len_u) = (off as usize, len as usize);
-                let bytes = &arena[off_u..off_u + len_u];
+                let (m, _) = wide_meta_at(arena, off_u, len_u);
+                // (more than `WM_CHARS` characters are not marked complete)
+                let ascii = if m & WM_INVALID != 0 { arena[off_u..off_u + len_u].is_ascii() } else { m >> WM_KIND_SHIFT & 3 == 0 && m & WM_COMPLETE != 0 };
                 let mut flags = 0u8;
-                if bytes.iter().any(|&b| b >= 0x80) {
+                if !ascii {
                     flags |= DEC_FLAG_NON_ASCII;
                 }
                 if ti < skip.len() && skip[ti] {
@@ -3408,17 +4720,706 @@ impl Tokenizer {
                 }
                 let mut data = [0u8; 12];
                 let elen = if len_u <= 12 {
-                    data[..len_u].copy_from_slice(bytes);
+                    match arena.get(off_u..off_u + 16) {
+                        Some(b) => {
+                            let b = u128::from_le_bytes(b.try_into().unwrap()) & ((1u128 << (8 * len_u)) - 1);
+                            data.copy_from_slice(&b.to_le_bytes()[..12]);
+                        }
+                        None => data[..len_u].copy_from_slice(&arena[off_u..off_u + len_u]),
+                    }
                     len_u as u8
                 } else {
                     data[0..4].copy_from_slice(&off.to_ne_bytes());
                     data[4..8].copy_from_slice(&len.to_ne_bytes());
                     DEC_OUTLINE_LEN
                 };
-                tbl.push(DecodeEntry { data, len: elen, flags, _pad: 0 });
+                let nch = (m & WM_CHARS).min(255) as u16;
+                let fast = m & WM_COMPLETE != 0 && (m & WM_CHARS) <= 255;
+                let kind = ((m >> WM_KIND_SHIFT) & 3) as u16;
+                let wm = nch | kind << 8 | ((1 << kind) - 1) << DW_KIND_SHIFT | if fast { DW_FAST } else { 0 };
+                tbl.push(DecodeEntry { data, len: elen, flags, wm });
             }
             tbl
         })
+    }
+
+    /// Are the tables for rows of non-Latin text there, or is there enough of
+    /// it to pay for building them (some ms)? A row can do without.
+    fn wide_ready(&self, ntoks: usize) -> bool {
+        const TOKENS: usize = 1 << 17;
+        self.wide_decode.get().is_some() || self.wide_toks.fetch_add(ntoks, std::sync::atomic::Ordering::Relaxed) + ntoks >= TOKENS
+    }
+
+    /// `wide_meta` of token `ti`.
+    #[inline]
+    fn wide_meta_of(&self, ti: usize) -> (u32, u16) {
+        match self.wide_decode.get() {
+            Some(w) => (w.meta[ti], w.piece[ti]),
+            None => {
+                let (off, len) = self.byte_span[ti];
+                wide_meta_at(&self.byte_arena, off as usize, len as usize)
+            }
+        }
+    }
+
+    /// The per-token decoded-text tables (built on first use).
+    fn wide_decode(&self) -> &WideDecode {
+        self.wide_decode.get_or_init(|| {
+            const {
+                assert!(std::mem::size_of::<Ucs2Entry>() == 16);
+            }
+            let n = self.byte_span.len();
+            let arena = self.byte_arena.as_slice();
+            let skip = self.special_skip_mask.as_slice();
+            let (mut meta, mut piece, mut e2, mut arena2) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::new());
+            for (ti, &(off, len)) in self.byte_span.iter().enumerate() {
+                let bytes = &arena[off as usize..off as usize + len as usize];
+                let (mut m, pc) = wide_meta_at(arena, off as usize, len as usize);
+                let kind = (m >> WM_KIND_SHIFT) & 3;
+                let nch = (m & WM_CHARS) as usize;
+                let special = ti < skip.len() && skip[ti];
+                let mut e = Ucs2Entry { u: [0; 7], n: if special { U2_SPECIAL } else { 0 } };
+                if m & WM_COMPLETE != 0 && kind <= 2 && nch <= U2_COUNT as usize {
+                    let txt = std::str::from_utf8(bytes).unwrap_or_default();
+                    if nch <= 7 {
+                        for (k, c) in txt.chars().enumerate() {
+                            e.u[k] = c as u16;
+                        }
+                    } else {
+                        let o = arena2.len() as u32;
+                        arena2.extend(txt.chars().map(|c| c as u16));
+                        e.u[0] = o as u16;
+                        e.u[1] = (o >> 16) as u16;
+                    }
+                    e.n |= nch as u16 | (kind as u16) << 12 | U2_FAST;
+                }
+                if special {
+                    m |= WM_SPECIAL;
+                }
+                meta.push(m);
+                piece.push(pc);
+                e2.push(e);
+            }
+            arena2.extend([0u16; 16]);
+            WideDecode { meta, piece, e2, arena2 }
+        })
+    }
+
+    /// Whether rows may be built from the per-token tables (no Whisper
+    /// filtering or leading-space strip, which only the byte path handles).
+    fn wide_ok(&self) -> bool {
+        cfg!(not(any(PyPy, GraalPy, Py_LIMITED_API)))
+            && self.whisper_ts_begin == u32::MAX
+            && self.whisper_sop_id == u32::MAX
+            && !self.decode_strip_space
+    }
+
+    /// One step of the UTF-8 automaton over a row's tokens (see `utf8_piece`)
+    /// for a token that is not complete UTF-8 with `piece` `p`: false if the
+    /// row's text cannot be valid UTF-8.
+    #[inline(always)]
+    fn piece_step(p: u32, need: &mut u32, allowed: &mut u32) -> bool {
+        let k_in = p & 3;
+        if k_in != 0 && (*allowed >> ((p >> 5) & 3)) & 1 == 0 {
+            return false;
+        }
+        if p & WP_ALL_CONT as u32 != 0 {
+            if *need < k_in {
+                return false;
+            }
+            *need -= k_in;
+            *allowed = 0xF;
+        } else {
+            if *need != k_in {
+                return false;
+            }
+            *need = (p >> 3) & 3;
+            *allowed = (p >> 7) & 0xF;
+        }
+        true
+    }
+
+    /// `(chars, str kind)` of the decoded text of `ids` (from the small
+    /// per-token table alone), or None if it is not valid UTF-8; the gathers
+    /// run the same automaton alongside their copies.
+    #[inline]
+    fn wide_plan(w: &WideDecode, ids: &[u32], skip_special: bool) -> Option<(usize, u32)> {
+        let skipm = if skip_special { WM_SPECIAL } else { 0 };
+        let (mut chars, mut kind, mut need, mut allowed) = (0usize, 0u32, 0u32, 0xFu32);
+        let (mp, nm) = (w.meta.as_ptr(), w.meta.len());
+        for (i, &t) in ids.iter().enumerate() {
+            if let Some(&pt) = ids.get(i + 32) {
+                if (pt as usize) < nm {
+                    chunk_table::prefetch(unsafe { mp.add(pt as usize) } as *const u8);
+                }
+            }
+            let Some(&m) = w.meta.get(t as usize) else { continue };
+            if m & skipm != 0 {
+                continue;
+            }
+            chars += (m & WM_CHARS) as usize;
+            kind = kind.max((m >> WM_KIND_SHIFT) & 3);
+            if m & WM_COMPLETE != 0 {
+                if need != 0 {
+                    return None;
+                }
+            } else if m & WM_INVALID != 0 || !Self::piece_step(w.piece[t as usize] as u32, &mut need, &mut allowed) {
+                return None;
+            }
+        }
+        (need == 0).then_some((chars, kind))
+    }
+
+    /// Whether a row looks mostly past Latin-1 (a quarter of its first 32
+    /// tokens): such rows copy UCS2 units per token, others gather bytes
+    /// (fewer, shorter table entries) and transcode them. Asks the entries
+    /// that gathering bytes reads next, so that a short row of bytes needs
+    /// no other table.
+    #[inline]
+    fn wide_first(dt: &[DecodeEntry], ids: &[u32]) -> bool {
+        let k = ids.len().min(32);
+        let mut wide = 0usize;
+        for &t in &ids[..k] {
+            if let Some(e) = dt.get(t as usize) {
+                wide += ((e.wm >> 8) & 3 >= 2) as usize;
+                if wide * 4 >= k {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Decode token `ti`'s bytes (not complete UTF-8) into chars at `put`,
+    /// carrying a char split across tokens in `cp` / `need`.
+    #[inline(never)]
+    fn decode_piece(&self, ti: usize, cp: &mut u32, need: &mut u32, put: impl FnMut(u32)) {
+        let (off, len) = self.byte_span[ti];
+        utf8_carry(&self.byte_arena[off as usize..off as usize + len as usize], cp, need, put);
+    }
+
+    /// The UTF-8 of `ids` into `out` (replacing it), exactly as
+    /// `gather_bytes_single_pass_into` without Whisper or space handling, and
+    /// `(chars, str kind)` of that text if it is valid UTF-8 (the automaton
+    /// of `wide_plan` runs alongside, on per-token counts in `wm`).
+    fn gather_utf8_stats(&self, ids: &[u32], skip_special: bool, out: &mut Vec<u8>) -> Option<(usize, u32)> {
+        const {
+            assert!(DEC_OUTLINE_LEN as u32 & TAIL_LONG != 0);
+        }
+        let special = if skip_special { (DEC_FLAG_SPECIAL as u32) << 8 } else { 0 };
+        let odd = TAIL_WHOLE | TAIL_LONG | special;
+        let dt = self.decode_table();
+        let (arena, alen) = (self.byte_arena.as_ptr(), self.byte_arena.len());
+        let n = ids.len();
+        out.clear();
+        out.reserve(n * 8 + 64);
+        let mut at = DecodeAt { i: 0, o: 0, chars: 0, seen: 0 };
+        let (mut need, mut allowed, mut invalid) = (0u32, 0xFu32, false);
+        unsafe {
+            loop {
+                // (inside of a character no token may be complete)
+                if need == 0 {
+                    copy_whole_utf8(dt, ids, odd, out.as_mut_ptr(), out.capacity() - 16, &mut at);
+                }
+                if at.i == n {
+                    break;
+                }
+                // a token of another kind, or no room
+                let ti = ids[at.i] as usize;
+                at.i += 1;
+                let Some(e) = dt.get(ti) else { continue };
+                let x = e.tail();
+                if x & special != 0 {
+                    continue;
+                }
+                at.seen |= x;
+                if x & TAIL_WHOLE != 0 {
+                    at.chars += (x >> 16 & 0xFF) as usize;
+                    invalid |= need != 0;
+                } else if !invalid {
+                    let (m, piece) = self.wide_meta_of(ti);
+                    at.chars += (m & WM_CHARS) as usize;
+                    invalid = if m & WM_COMPLETE != 0 {
+                        need != 0
+                    } else {
+                        m & WM_INVALID != 0 || !Self::piece_step(piece as u32, &mut need, &mut allowed)
+                    };
+                }
+                if invalid {
+                    need = 0;
+                }
+                let (src, len) = if x & TAIL_LONG == 0 {
+                    (e as *const DecodeEntry as *const u8, (x & 0xFF) as usize)
+                } else {
+                    let (off, len) = e.outline_span();
+                    (arena.add(off), len)
+                };
+                let o = at.o;
+                if o + len + 16 > out.capacity() {
+                    out.set_len(o);
+                    out.reserve(len + 16 + (n - at.i) * 8);
+                }
+                let dst = out.as_mut_ptr().add(o);
+                if x & TAIL_LONG == 0 || src as usize + len + 16 <= arena as usize + alen {
+                    copy16_over(src, dst, len);
+                } else {
+                    std::ptr::copy_nonoverlapping(src, dst, len);
+                }
+                at.o = o + len;
+            }
+            out.set_len(at.o);
+        }
+        let ones = at.seen >> (16 + DW_KIND_SHIFT) & 7;
+        (!invalid && need == 0).then_some((at.chars, ones - (ones >> 1) - (ones >> 2)))
+    }
+
+    /// The text of `ids` as UCS2 units into `out` (replacing it), with
+    /// `(chars, str kind)`; None if it is not valid UTF-8 or has chars past
+    /// U+FFFF (`out` is then unspecified).
+    fn gather_ucs2_stats(&self, ids: &[u32], skip_special: bool, out: &mut Vec<u16>) -> Option<(usize, u32)> {
+        let special = if skip_special { U2_SPECIAL as u32 } else { 0 };
+        let odd = U2_FAST as u32 | special;
+        let w = self.wide_decode();
+        let n = ids.len();
+        out.clear();
+        out.reserve(n * 6 + 32);
+        let mut at = DecodeAt { i: 0, o: 0, chars: 0, seen: 0 };
+        let (mut need, mut allowed, mut cp, mut cneed) = (0u32, 0xFu32, 0u32, 0u32);
+        let mut longs = 0;
+        unsafe {
+            loop {
+                if need == 0 {
+                    let (to, last) = (out.as_mut_ptr(), out.capacity() - 16);
+                    if longs * 32 <= at.i {
+                        copy_whole_ucs2::<false>(w, ids, odd | (U2_COUNT & !7) as u32, to, last, &mut at);
+                    } else {
+                        copy_whole_ucs2::<true>(w, ids, odd | (U2_COUNT & !15) as u32, to, last, &mut at);
+                    }
+                }
+                if at.i == n {
+                    break;
+                }
+                let ti = ids[at.i] as usize;
+                at.i += 1;
+                let Some(e) = w.e2.get(ti) else { continue };
+                let x = e.n as u32;
+                if x & special != 0 {
+                    continue;
+                }
+                let (whole, m) = (x & U2_FAST as u32 != 0, w.meta[ti]);
+                let k = (m & WM_CHARS) as usize;
+                let mut o = at.o;
+                if o + k + 16 > out.capacity() {
+                    out.set_len(o);
+                    out.reserve(k + 16 + (n - at.i) * 6);
+                }
+                let dst = out.as_mut_ptr();
+                if whole {
+                    if need != 0 {
+                        return None;
+                    }
+                    let src = if k <= 7 { e.u.as_ptr() } else { w.arena2.as_ptr().add(e.far()) };
+                    longs += (8..16).contains(&k) as usize;
+                    copy16_over(src as *const u8, dst.add(o) as *mut u8, k * 2);
+                    o += k;
+                    at.seen |= x;
+                } else {
+                    let kind = m >> WM_KIND_SHIFT & 3;
+                    if m & (WM_COMPLETE | WM_INVALID) != 0 || kind == 3 || !Self::piece_step(w.piece[ti] as u32, &mut need, &mut allowed) {
+                        return None;
+                    }
+                    at.seen |= kind << 12;
+                    self.decode_piece(ti, &mut cp, &mut cneed, |c| {
+                        *dst.add(o) = c as u16;
+                        o += 1;
+                    });
+                }
+                at.o = o;
+            }
+            if need != 0 {
+                return None;
+            }
+            out.set_len(at.o);
+        }
+        // (kinds 1 and 2 together are 3)
+        Some((at.o, (at.seen >> 12 & 3).min(2)))
+    }
+
+    /// Write the ASCII text of `ids` (a `wide_plan` kind-0 row of `chars`
+    /// chars) straight into `dst`: 16-byte stores while they fit (their slack
+    /// is overwritten by the next token), exact copies at the end.
+    unsafe fn gather_ascii_into(&self, ids: &[u32], skip_special: bool, dst: *mut u8, chars: usize) {
+        let dt = self.decode_table();
+        let (ndt, dtp) = (dt.len(), dt.as_ptr());
+        let (arena, alen) = (self.byte_arena.as_ptr(), self.byte_arena.len());
+        let n = ids.len();
+        let mut o = 0usize;
+        for i in 0..n {
+            if i + 16 < n {
+                let pt = *ids.get_unchecked(i + 16) as usize;
+                if pt < ndt {
+                    chunk_table::prefetch(dtp.add(pt) as *const u8);
+                }
+            }
+            let ti = *ids.get_unchecked(i) as usize;
+            if ti >= ndt {
+                continue;
+            }
+            let e = dtp.add(ti);
+            if skip_special && ((*e).flags & DEC_FLAG_SPECIAL) != 0 {
+                continue;
+            }
+            let len = (*e).len;
+            if len != DEC_OUTLINE_LEN {
+                let k = len as usize;
+                if o + 16 <= chars {
+                    std::ptr::copy_nonoverlapping(e as *const u8, dst.add(o), 16);
+                } else {
+                    // the str was sized from `wide_plan`: never write past it
+                    assert!(o + k <= chars, "decode: row text changed size");
+                    std::ptr::copy_nonoverlapping(e as *const u8, dst.add(o), k);
+                }
+                o += k;
+            } else {
+                let (off, l) = (*e).outline_span();
+                if o + l + 16 <= chars && off + l + 16 <= alen {
+                    copy16_over(arena.add(off), dst.add(o), l);
+                } else {
+                    assert!(o + l <= chars, "decode: row text changed size");
+                    std::ptr::copy_nonoverlapping(arena.add(off), dst.add(o), l);
+                }
+                o += l;
+            }
+        }
+        assert_eq!(o, chars, "decode: row text changed size");
+    }
+
+    /// Write the UCS2 text of `ids` (a `wide_plan` kind-2 row of `chars`
+    /// chars) straight into `dst` (stores as in `gather_ascii_into`; chars
+    /// split across tokens are decoded from their bytes).
+    unsafe fn gather_ucs2_into(&self, ids: &[u32], skip_special: bool, dst: *mut u16, chars: usize) {
+        let w = self.wide_decode();
+        let (e2, ar, nm) = (w.e2.as_ptr(), w.arena2.as_ptr(), w.e2.len());
+        let skipm = if skip_special { U2_SPECIAL } else { 0 };
+        let n = ids.len();
+        let (mut o, mut cp, mut cneed) = (0usize, 0u32, 0u32);
+        for i in 0..n {
+            if i + 16 < n {
+                let pt = *ids.get_unchecked(i + 16) as usize;
+                if pt < nm {
+                    chunk_table::prefetch(e2.add(pt) as *const u8);
+                }
+            }
+            let ti = *ids.get_unchecked(i) as usize;
+            if ti >= nm {
+                continue;
+            }
+            let e = e2.add(ti);
+            let nn = (*e).n;
+            if nn & skipm != 0 {
+                continue;
+            }
+            if nn & U2_FAST != 0 {
+                let k = (nn & U2_COUNT) as usize;
+                if k <= 7 {
+                    if o + 8 <= chars {
+                        std::ptr::copy_nonoverlapping(e as *const u8, dst.add(o) as *mut u8, 16);
+                    } else {
+                        assert!(o + k <= chars, "decode: row text changed size");
+                        std::ptr::copy_nonoverlapping(e as *const u16, dst.add(o), k);
+                    }
+                } else {
+                    let src = ar.add((*e).u[0] as usize | ((*e).u[1] as usize) << 16);
+                    if o + k + 8 <= chars {
+                        copy16_over(src as *const u8, dst.add(o) as *mut u8, k * 2);
+                    } else {
+                        assert!(o + k <= chars, "decode: row text changed size");
+                        std::ptr::copy_nonoverlapping(src, dst.add(o), k);
+                    }
+                }
+                o += k;
+            } else {
+                self.decode_piece(ti, &mut cp, &mut cneed, |c| {
+                    assert!(o < chars, "decode: row text changed size");
+                    *dst.add(o) = c as u16;
+                    o += 1;
+                });
+            }
+        }
+        assert_eq!(o, chars, "decode: row text changed size");
+    }
+
+    /// Write the decoded text of `ids` (`chars` chars of `str` kind `kind`,
+    /// as `wide_plan` found) into the data `data` of a fresh `str`: ASCII
+    /// and UCS2 rows straight from the per-token tables, others gathered into
+    /// a per-thread scratch buffer and transcoded. Touches no Python state.
+    unsafe fn fill_row_text(&self, ids: &[u32], skip_special: bool, kind: u8, chars: usize, data: *mut u8) {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        match kind {
+            0 => return self.gather_ascii_into(ids, skip_special, data, chars),
+            2 => return self.gather_ucs2_into(ids, skip_special, data as *mut u16, chars),
+            _ => {}
+        }
+        SCRATCH.with_borrow_mut(|b| {
+            let st = self.gather_utf8_stats(ids, skip_special, b);
+            assert_eq!(st, Some((chars, kind as u32)), "decode: row text changed size");
+            utf8_fill_raw(data, b, [127, 255, 0xFFFF, 0x10FFFF][kind as usize]);
+            if b.capacity() > 1 << 22 {
+                *b = Vec::new();
+            }
+        })
+    }
+
+    /// The `str` of one row, made without the GIL: `decode_slice_to_pystr`
+    /// for tokenizers with `wide_ok()`. For a short one only the text, in
+    /// `short` (words, so that characters of any width are aligned): CPython's
+    /// own allocator for small objects is faster then.
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+    fn raw_text(&self, raw: raw_obj::Raw, ids: &[u32], skip_special: bool, units: &mut Vec<u16>, buf: &mut Vec<u8>, short: &mut Vec<u32>) -> RowText {
+        // the empty string and single characters are CPython's shared objects
+        let own = |chars: usize, kind: u32| chars > 0 && !(kind == 1 && chars == 1);
+        let mut new = |kind: u32, chars: usize, fill: &dyn Fn(*mut u8)| {
+            let bytes = chars * [1, 1, 2, 4][kind as usize];
+            if bytes < 128 {
+                let at = short.len();
+                short.resize(at + bytes.div_ceil(4), 0);
+                fill(short[at..].as_mut_ptr() as *mut u8);
+                return RowText::Short { at: at * 4, chars: chars as u32, kind: kind as u8 };
+            }
+            // SAFETY: as above
+            let (o, text) = unsafe { raw.text(kind as usize, chars) };
+            fill(text);
+            RowText::Str(o as usize)
+        };
+        if Self::wide_first(self.decode_table(), ids) && self.wide_ready(ids.len()) {
+            if let Some((chars, kind)) = self.gather_ucs2_stats(ids, skip_special, units).filter(|&(c, k)| own(c, k)) {
+                // SAFETY: room for `chars` characters
+                return new(kind, chars, &|to| unsafe { units_fill_raw(to, units, kind as u8) });
+            }
+        }
+        if let Some((chars, kind)) = self.gather_utf8_stats(ids, skip_special, buf).filter(|&(c, k)| own(c, k)) {
+            // SAFETY: as above
+            return new(kind, chars, &|to| unsafe { utf8_fill_raw(to, buf, [127, 255, 0xFFFF, 0x10FFFF][kind as usize]) });
+        }
+        RowText::Bytes(buf.clone())
+    }
+
+    /// `list[str]` of `n` rows, made by several threads. `read(r, buf)` gives
+    /// the ids of row `r` without the GIL; `Some(None)` if it wrote them to
+    /// `buf`. `unread(r)` makes the `str` of a row that it cannot read; `None`
+    /// if that is impossible too.
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+    #[allow(clippy::too_many_arguments)]
+    fn texts_of_rows<'py, 'r>(
+        &self,
+        py: Python<'py>,
+        raw: raw_obj::Raw,
+        n: usize,
+        num_threads: usize,
+        skip_special: bool,
+        weight: impl Fn(usize) -> usize,
+        read: impl Fn(usize, &mut Vec<u32>) -> Option<Option<&'r [u32]>> + Sync,
+        mut unread: impl FnMut(usize) -> Option<Bound<'py, PyString>>,
+    ) -> Option<Bound<'py, PyList>> {
+        use pyo3::ffi;
+        let _ = self.decode_table();
+        let mut rows: Vec<RowText> = Vec::with_capacity(n);
+        let to = Slots(rows.as_mut_ptr());
+        let shorts: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
+        self.par_ranges(num_threads, n, weight, |range| {
+            Self::with_buffers(|s| {
+                let mut short = Vec::new();
+                for r in range.clone() {
+                    let t = match read(r, &mut s.out) {
+                        Some(ids) => self.raw_text(raw, ids.unwrap_or(&s.out), skip_special, &mut s.units, &mut s.utf8, &mut short),
+                        None => RowText::Unread,
+                    };
+                    // SAFETY: within the capacity; row `r` is ours
+                    unsafe { to.at(r).write(t) };
+                }
+                s.out.clear();
+                s.trim_decode_buffers();
+                if !short.is_empty() {
+                    for r in range {
+                        // SAFETY: written above; the text stays where it is
+                        if let RowText::Short { at, .. } = unsafe { &mut *to.at(r) } {
+                            *at += short.as_ptr() as usize;
+                        }
+                    }
+                    shorts.lock().unwrap_or_else(|e| e.into_inner()).push(short);
+                }
+            })
+        });
+        // SAFETY: every row was written; each `Str` is a new object that
+        // nobody else has; the GIL is held
+        unsafe {
+            rows.set_len(n);
+            let outer = ffi::PyList_New(n as ffi::Py_ssize_t);
+            assert!(!outer.is_null(), "list alloc");
+            let mut ok = true;
+            for (r, t) in rows.into_iter().enumerate() {
+                let o = match t {
+                    RowText::Str(o) => o as *mut ffi::PyObject,
+                    _ if !ok => continue,
+                    RowText::Short { at, chars, kind } => {
+                        let o = ffi::PyUnicode_New(chars as ffi::Py_ssize_t, [127, 255, 0xFFFF, 0x10FFFF][kind as usize]);
+                        assert!(!o.is_null(), "str alloc");
+                        std::ptr::copy_nonoverlapping(at as *const u8, ffi::PyUnicode_DATA(o) as *mut u8, chars as usize * [1, 1, 2, 4][kind as usize]);
+                        o
+                    }
+                    RowText::Bytes(b) => bytes_to_pystr(py, &b).into_ptr(),
+                    RowText::Unread => match unread(r) {
+                        Some(t) => t.into_ptr(),
+                        None => {
+                            ok = false;
+                            continue;
+                        }
+                    },
+                };
+                ffi::PyList_SET_ITEM(outer, r as ffi::Py_ssize_t, o);
+            }
+            let outer = Bound::from_owned_ptr(py, outer);
+            ok.then(|| outer.cast_into_unchecked())
+        }
+    }
+
+    /// `decode_batch` of the `nrows` lists of ints in `lists` in one pass. The
+    /// caller keeps the GIL and runs no Python code meanwhile, so nothing can
+    /// change the lists or ints: other threads read them directly (no C-API
+    /// calls). `None` if this way is closed, or for items that are no token ids.
+    #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+    unsafe fn decode_lists<'py>(&self, py: Python<'py>, lists: *mut pyo3::ffi::PyObject, nrows: usize, num_threads: usize, skip_special: bool) -> Option<Bound<'py, PyList>> {
+        use pyo3::ffi;
+        let at = lists as usize;
+        let row = |r: usize| {
+            let l = ffi::PyList_GET_ITEM(at as *mut ffi::PyObject, r as ffi::Py_ssize_t);
+            (l, ffi::PyList_GET_SIZE(l) as usize)
+        };
+        // rows with other ints (big ones, bools, ...): the general reader; not for
+        // other objects, as it would run the code of their class
+        let unread = |r: usize| {
+            let (l, n) = row(r);
+            let mut ids: Vec<u32> = Vec::with_capacity(n);
+            let ints = (0..n).all(|i| ffi::PyLong_Check(ffi::PyList_GET_ITEM(l, i as ffi::Py_ssize_t)) != 0);
+            if !ints || !extract_pylist_u32_into(l, n, ids.as_mut_ptr(), true) {
+                ffi::PyErr_Clear();
+                return None;
+            }
+            ids.set_len(n);
+            Some(self.decode_slice_to_pystr(py, &ids, skip_special, false, 0.02, 1500, &mut Vec::new()))
+        };
+        let read = |r: usize, buf: &mut Vec<u32>| {
+            let (l, n) = row(r);
+            buf.clear();
+            buf.reserve(n);
+            let ok = extract_pylist_u32_inline_only(l, n, buf.as_mut_ptr());
+            if ok {
+                buf.set_len(n);
+            }
+            ok
+        };
+        self.decode_rows(py, nrows, num_threads, skip_special, |r| row(r).1, read, unread)
+    }
+
+    /// `list[str]` of `nrows` rows of about `len(r)` ids. `read(r, buf)` writes
+    /// the ids of row `r` to `buf`, on any thread and without the C-API, while
+    /// the caller keeps the GIL; it returns false for a row that it cannot read.
+    /// `unread(r)` makes the `str` of such a row. `None` if it cannot either, or
+    /// if threads cannot make the objects here: then another way is needed.
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_rows<'py>(
+        &self,
+        py: Python<'py>,
+        nrows: usize,
+        num_threads: usize,
+        skip_special: bool,
+        len: impl Fn(usize) -> usize,
+        read: impl Fn(usize, &mut Vec<u32>) -> bool + Sync,
+        mut unread: impl FnMut(usize) -> Option<Bound<'py, PyString>>,
+    ) -> Option<Bound<'py, PyList>> {
+        if num_threads != 1 {
+            let raw = raw_obj::current(py).filter(|_| self.wide_ok())?;
+            return self.texts_of_rows(py, raw, nrows, num_threads, skip_special, |r| len(r) * 4, |r, buf| read(r, buf).then_some(None), unread);
+        }
+        use pyo3::ffi;
+        // SAFETY: each slot of the new list gets one owned reference
+        unsafe {
+            let outer = ffi::PyList_New(nrows as ffi::Py_ssize_t);
+            assert!(!outer.is_null(), "list alloc");
+            let outer = Bound::from_owned_ptr(py, outer);
+            Self::with_buffers(|s| {
+                for r in 0..nrows {
+                    let t = if read(r, &mut s.out) {
+                        self.decode_slice_to_pystr(py, &s.out, skip_special, false, 0.02, 1500, &mut s.utf8)
+                    } else {
+                        unread(r)?
+                    };
+                    ffi::PyList_SET_ITEM(outer.as_ptr(), r as ffi::Py_ssize_t, t.into_ptr());
+                }
+                s.out.clear();
+                s.trim_decode_buffers();
+                Some(outer.cast_into_unchecked())
+            })
+        }
+    }
+
+    /// How to build the `str` of one decoded row (see `RowPlan`).
+    fn plan_row(&self, ids: &[u32], wide: bool, skip_special: bool, ts: bool, time_precision: f64, segment_size: usize) -> RowPlan {
+        if wide {
+            // one Latin-1 char: CPython's shared single-character string (see `utf8_plan`)
+            return match Self::wide_plan(self.wide_decode(), ids, skip_special) {
+                Some((chars, kind)) if !(kind == 1 && chars == 1) => RowPlan::Planned { chars, kind: kind as u8 },
+                _ => {
+                    let mut buf = Vec::new();
+                    let _ = self.gather_utf8_stats(ids, skip_special, &mut buf);
+                    RowPlan::Bytes { buf, chars: 0, maxchar: 0 }
+                }
+            };
+        }
+        let (buf, ascii) = self.gather_bytes_fast_opts(ids, skip_special, ts, time_precision, segment_size);
+        if ascii {
+            let chars = buf.len();
+            return RowPlan::Bytes { buf, chars, maxchar: 127 };
+        }
+        match utf8_plan(&buf) {
+            Some((chars, maxchar)) => RowPlan::Bytes { buf, chars, maxchar },
+            None => RowPlan::Bytes { buf, chars: 0, maxchar: 0 },
+        }
+    }
+
+    /// Allocate the `str` for `p` (GIL held): `(object, data to fill)`, data
+    /// null when the object is already complete; null object on MemoryError.
+    unsafe fn alloc_plan(py: Python<'_>, p: &RowPlan) -> (*mut pyo3::ffi::PyObject, *mut u8) {
+        let empty = || (PyString::new(py, "").into_ptr(), std::ptr::null_mut());
+        match p {
+            RowPlan::Bytes { buf, maxchar: 0, .. } => (bytes_to_pystr(py, buf).into_ptr(), std::ptr::null_mut()),
+            RowPlan::Bytes { chars: 0, .. } | RowPlan::Planned { chars: 0, .. } => empty(),
+            #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+            RowPlan::Planned { kind, chars } => {
+                let o = pyo3::ffi::PyUnicode_New(*chars as pyo3::ffi::Py_ssize_t, [127, 255, 0xFFFF, 0x10FFFF][*kind as usize]);
+                (o, if o.is_null() { std::ptr::null_mut() } else { pyo3::ffi::PyUnicode_DATA(o) as *mut u8 })
+            }
+            #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+            RowPlan::Bytes { chars, maxchar, .. } => {
+                let o = pyo3::ffi::PyUnicode_New(*chars as pyo3::ffi::Py_ssize_t, *maxchar);
+                (o, if o.is_null() { std::ptr::null_mut() } else { pyo3::ffi::PyUnicode_DATA(o) as *mut u8 })
+            }
+            #[cfg(any(PyPy, GraalPy, Py_LIMITED_API))]
+            RowPlan::Bytes { buf, .. } => (bytes_to_pystr(py, buf).into_ptr(), std::ptr::null_mut()),
+            #[cfg(any(PyPy, GraalPy, Py_LIMITED_API))]
+            RowPlan::Planned { .. } => unreachable!("wide_ok() is false here"),
+        }
+    }
+
+    /// Fill a `str` allocated by `alloc_plan` (no Python state touched).
+    unsafe fn fill_plan(&self, p: &RowPlan, ids: &[u32], skip_special: bool, data: *mut u8) {
+        match p {
+            RowPlan::Planned { chars, kind } => self.fill_row_text(ids, skip_special, *kind, *chars, data),
+            RowPlan::Bytes { buf, maxchar, .. } => utf8_fill_raw(data, buf, *maxchar),
+        }
     }
 
     /// Single-pass fast decode of `&[u32]` into `buf` (cleared first), returning
@@ -3492,7 +5493,7 @@ impl Tokenizer {
                         if dst.add(16) > cap_end {
                             ensure_cap(buf, &mut base, &mut dst, &mut cap_end, 16, n - i);
                         }
-                        std::ptr::copy_nonoverlapping(&e as *const DecodeEntry as *const u8, dst, 16);
+                        std::ptr::copy_nonoverlapping(dtp.add(ti) as *const u8, dst, 16);
                         dst = dst.add(e.len as usize);
                     } else {
                         let (off, len) = e.outline_span();
@@ -3528,7 +5529,7 @@ impl Tokenizer {
                         if dst.add(16) > cap_end {
                             ensure_cap(buf, &mut base, &mut dst, &mut cap_end, 16, n - i);
                         }
-                        std::ptr::copy_nonoverlapping(&e as *const DecodeEntry as *const u8, dst, 16);
+                        std::ptr::copy_nonoverlapping(dtp.add(ti) as *const u8, dst, 16);
                         dst = dst.add(e.len as usize);
                     } else {
                         let (off, len) = e.outline_span();
@@ -3583,10 +5584,11 @@ impl Tokenizer {
         let mut non_ascii = 0u8;
 
         #[inline(always)]
-        unsafe fn read_one_id(item: *mut ffi::PyObject, inline_long: bool) -> Option<u32> {
+        unsafe fn read_one_id(list: *mut ffi::PyObject, n: usize, i: usize, inline_long: bool) -> Option<u32> {
             #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
             if inline_long {
                 let lt = &raw mut ffi::PyLong_Type;
+                let item = ffi::PyList_GET_ITEM(list, i as ffi::Py_ssize_t);
                 if ffi::Py_TYPE(item) == lt {
                     let tag = *(item as *const usize).add(2) & !4usize;
                     if tag == 8 {
@@ -3598,11 +5600,7 @@ impl Tokenizer {
                 }
             }
             let _ = inline_long;
-            let val = ffi::PyLong_AsLongLong(item);
-            if val < 0 || val > u32::MAX as i64 || !ffi::PyErr_Occurred().is_null() {
-                return None;
-            }
-            Some(val as u32)
+            id_of_item(list, n, i)
         }
 
         #[inline(always)]
@@ -3624,8 +5622,7 @@ impl Tokenizer {
             if j + RING < n {
                 chunk_table::prefetch(ffi::PyList_GET_ITEM(list_ptr, (j + RING) as ffi::Py_ssize_t) as *const u8);
             }
-            let item = ffi::PyList_GET_ITEM(list_ptr, j as ffi::Py_ssize_t);
-            let t = read_one_id(item, inline_long)?;
+            let t = read_one_id(list_ptr, n, j, inline_long)?;
             *slot = t;
             if (t as usize) < ndt {
                 chunk_table::prefetch(dtp.add(t as usize) as *const u8);
@@ -3645,7 +5642,7 @@ impl Tokenizer {
                                 if dst.add(16) > cap_end {
                                     ensure_cap(buf, &mut base, &mut dst, &mut cap_end, 16, $rem_toks);
                                 }
-                                std::ptr::copy_nonoverlapping(&e as *const DecodeEntry as *const u8, dst, 16);
+                                std::ptr::copy_nonoverlapping(dtp.add(ti) as *const u8, dst, 16);
                                 dst = dst.add(e.len as usize);
                             } else {
                                 let (off, len) = e.outline_span();
@@ -3668,8 +5665,7 @@ impl Tokenizer {
                 let t = *ring.get_unchecked(slot);
                 let pf_item = ffi::PyList_GET_ITEM(list_ptr, (i + 2 * RING) as ffi::Py_ssize_t);
                 chunk_table::prefetch(pf_item as *const u8);
-                let next_item = ffi::PyList_GET_ITEM(list_ptr, (i + RING) as ffi::Py_ssize_t);
-                let tn = read_one_id(next_item, inline_long)?;
+                let tn = read_one_id(list_ptr, n, i + RING, inline_long)?;
                 *ring.get_unchecked_mut(slot) = tn;
                 if (tn as usize) < ndt {
                     chunk_table::prefetch(dtp.add(tn as usize) as *const u8);
@@ -3681,8 +5677,7 @@ impl Tokenizer {
                 let t = *ring.get_unchecked(slot);
                 let next_idx = i + RING;
                 if next_idx < n {
-                    let next_item = ffi::PyList_GET_ITEM(list_ptr, next_idx as ffi::Py_ssize_t);
-                    let tn = read_one_id(next_item, inline_long)?;
+                    let tn = read_one_id(list_ptr, n, next_idx, inline_long)?;
                     *ring.get_unchecked_mut(slot) = tn;
                     if (tn as usize) < ndt {
                         chunk_table::prefetch(dtp.add(tn as usize) as *const u8);
@@ -3696,8 +5691,7 @@ impl Tokenizer {
                 let t = *ring.get_unchecked(slot);
                 let pf_item = ffi::PyList_GET_ITEM(list_ptr, (i + 2 * RING) as ffi::Py_ssize_t);
                 chunk_table::prefetch(pf_item as *const u8);
-                let next_item = ffi::PyList_GET_ITEM(list_ptr, (i + RING) as ffi::Py_ssize_t);
-                let tn = read_one_id(next_item, inline_long)?;
+                let tn = read_one_id(list_ptr, n, i + RING, inline_long)?;
                 *ring.get_unchecked_mut(slot) = tn;
                 if (tn as usize) < ndt {
                     chunk_table::prefetch(dtp.add(tn as usize) as *const u8);
@@ -3709,8 +5703,7 @@ impl Tokenizer {
                 let t = *ring.get_unchecked(slot);
                 let next_idx = i + RING;
                 if next_idx < n {
-                    let next_item = ffi::PyList_GET_ITEM(list_ptr, next_idx as ffi::Py_ssize_t);
-                    let tn = read_one_id(next_item, inline_long)?;
+                    let tn = read_one_id(list_ptr, n, next_idx, inline_long)?;
                     *ring.get_unchecked_mut(slot) = tn;
                     if (tn as usize) < ndt {
                         chunk_table::prefetch(dtp.add(tn as usize) as *const u8);
@@ -3746,6 +5739,47 @@ impl Tokenizer {
         (buf, is_ascii)
     }
 
+    /// The `str` of up to 8 tokens if all are short ASCII text: what
+    /// `decode_slice_to_pystr` does for any tokens takes longer to begin.
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+    #[inline(always)]
+    fn few_ascii<'py>(&self, py: Python<'py>, ids: &[u32], skip_special: bool) -> Option<Bound<'py, PyString>> {
+        const FEW: usize = 8;
+        if ids.len() > FEW {
+            return None;
+        }
+        let special = if skip_special { (DEC_FLAG_SPECIAL as u32) << 8 } else { 0 };
+        // complete, in the table itself, not special, of `str` kind 0
+        let odd = TAIL_WHOLE | TAIL_LONG | special | 7 << (16 + DW_KIND_SHIFT);
+        let dt = self.decode_table();
+        let mut text = [std::mem::MaybeUninit::<[u8; 16]>::uninit(); FEW];
+        let (to, mut o) = (text.as_mut_ptr() as *mut u8, 0);
+        for &t in ids {
+            let e = dt.get(t as usize)?;
+            let x = e.tail();
+            if x & odd != TAIL_WHOLE {
+                return None;
+            }
+            // SAFETY: such a token has up to 12 bytes, so there is room for 16
+            // more behind up to 7 of them
+            unsafe { std::ptr::copy_nonoverlapping(e as *const DecodeEntry as *const u8, to.add(o), 16) };
+            o += (x & 0xFF) as usize;
+        }
+        if o == 0 {
+            return None;
+        }
+        // SAFETY: the GIL is held; `o` bytes of ASCII were written to `text`
+        unsafe {
+            let s = pyo3::ffi::PyUnicode_New(o as pyo3::ffi::Py_ssize_t, 127);
+            if s.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(to, pyo3::ffi::PyUnicode_DATA(s) as *mut u8, o);
+            Some(Bound::from_owned_ptr(py, s).cast_into_unchecked())
+        }
+    }
+
     /// Decode `&[u32]` directly to a Python `str` using a single-pass gather
     /// into reusable `scratch_buf`, then direct `PyUnicode_New(len, 127)` for
     /// pure ASCII (skipping UTF-8 validation) or 1-pass `PyUnicode_DecodeUTF8`.
@@ -3760,6 +5794,51 @@ impl Tokenizer {
         segment_size: usize,
         scratch_buf: &mut Vec<u8>,
     ) -> Bound<'py, PyString> {
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        if self.wide_ok() {
+            if let Some(s) = self.few_ascii(py, ids, skip_special) {
+                return s;
+            }
+            thread_local! {
+                static UNITS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let new_str = |chars: usize, maxchar: u32, fill: &dyn Fn(*mut u8)| unsafe {
+                let obj = pyo3::ffi::PyUnicode_New(chars as pyo3::ffi::Py_ssize_t, maxchar);
+                if obj.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return None;
+                }
+                fill(pyo3::ffi::PyUnicode_DATA(obj) as *mut u8);
+                Some(Bound::from_owned_ptr(py, obj).cast_into_unchecked::<PyString>())
+            };
+            if Self::wide_first(self.decode_table(), ids) && self.wide_ready(ids.len()) {
+                let done = UNITS.with_borrow_mut(|u| {
+                    let r = match self.gather_ucs2_stats(ids, skip_special, u) {
+                        Some((chars, kind)) if chars > 0 && !(kind == 1 && chars == 1) => {
+                            new_str(chars, [127, 255, 0xFFFF][kind as usize], &|d| unsafe { units_fill_raw(d, u, kind as u8) })
+                        }
+                        _ => None,
+                    };
+                    if u.capacity() > 1 << 21 {
+                        *u = Vec::new();
+                    }
+                    r
+                });
+                if let Some(sv) = done {
+                    return sv;
+                }
+            }
+            if let Some((chars, kind)) = self.gather_utf8_stats(ids, skip_special, scratch_buf) {
+                if chars > 0 && !(kind == 1 && chars == 1) {
+                    let maxchar = [127, 255, 0xFFFF, 0x10FFFF][kind as usize];
+                    let buf: &[u8] = scratch_buf;
+                    if let Some(sv) = new_str(chars, maxchar, &|d| unsafe { utf8_fill_raw(d, buf, maxchar) }) {
+                        return sv;
+                    }
+                }
+            }
+            return bytes_to_pystr(py, scratch_buf);
+        }
         let is_ascii = if decode_with_timestamps && self.whisper_ts_begin != u32::MAX {
             self.gather_bytes_into_opts(ids, skip_special, true, time_precision, segment_size, scratch_buf)
         } else {
@@ -3967,7 +6046,7 @@ impl Tokenizer {
                                 if dst.add(16) > cap_end {
                                     ensure_cap(out, &mut base, &mut dst, &mut cap_end, 16, n - i);
                                 }
-                                std::ptr::copy_nonoverlapping(&e as *const DecodeEntry as *const u8, dst, 16);
+                                std::ptr::copy_nonoverlapping(dtp.add(ti) as *const u8, dst, 16);
                                 dst = dst.add(e.len as usize);
                             } else {
                                 let (off, len) = e.outline_span();
@@ -4047,6 +6126,208 @@ impl Tokenizer {
         }
         self.finish_chunk(s, Merge::Auto);
         true
+    }
+
+    /// The cut filter, built once this thread has seen `CUT_AFTER` bytes of
+    /// long CJK runs (`len` = this run's): the build is ~10M instructions, so
+    /// text with a few such runs (English quoting a Chinese name) never pays
+    /// for it, while Chinese or Japanese text gets it within its first 64 KB.
+    #[inline]
+    fn cut_filter(&self, s: &mut Scratch, len: usize) -> Option<&cut::Cut3> {
+        const CUT_AFTER: u32 = 64 << 10;
+        if let Some(f) = self.cut.get() {
+            return f.as_ref();
+        }
+        s.cut_seen = s.cut_seen.saturating_add(len as u32);
+        if s.cut_seen < CUT_AFTER {
+            return None;
+        }
+        self.cut.get_or_init(|| self.build_cut_filter()).as_ref()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_cut_filter(&self) -> Option<cut::Cut3> {
+        if self.byte_fallback
+            || self.singleton_eow.is_some()
+            || !self.is_byte_level
+            || self.raw_merges.is_empty()
+            || std::env::var_os("TUETOKEN_NO_CUT").is_some()
+        {
+            return None;
+        }
+        Some(cut::Cut3::build(&self.raw_merges, &self.byte_span, &self.byte_arena, self.ignore_merges))
+    }
+
+    /// Merge a chunk longer than `MAX_KEY` that no cache answered. A run of
+    /// Chinese or Japanese with exact cut points (see `cut`) is encoded piece
+    /// by piece through the chunk caches instead: such long runs are almost
+    /// never seen twice, but the pieces between their cut points nearly
+    /// always. Text whose runs rarely have cut points is re-tried only now and
+    /// then.
+    #[inline(never)]
+    /// True when the cut path encoded the chunk (see `chunk_table::Doorkeeper`).
+    fn process_long(&self, bytes: &[u8], pos: usize, end: usize, n: usize, s: &mut Scratch) -> bool {
+        debug_assert!(end - pos > chunk_table::MAX_KEY);
+        const MAX_MISS: u16 = 192; // try while >= 1/4 of the positions are cuts
+        let chunk = &bytes[pos..end];
+        // A run of Chinese or Japanese: one of the first three bytes starts a
+        // 3-byte character, and the next two characters and the last one are
+        // kana or CJK ideographs (lead bytes E3..=E9). Other 3-byte scripts
+        // (Devanagari, Thai, Hangul) keep the plain path: in Hindi most
+        // positions inside a syllable are spanned, and it measured slower.
+        let cjk = |b: u8| (0xE3..=0xE9).contains(&b);
+        let off = chunk[..3].iter().position(|&b| b & 0xF0 == 0xE0);
+        if let Some(off) = off.filter(|&o| cjk(chunk[o + 3]) && cjk(chunk[o + 6]) && cjk(chunk[chunk.len() - 3])) {
+            // The whole-chunk vocabulary shortcut comes first.
+            if self.ignore_merges {
+                if let Some(&id) = self.ignore_lookup.as_ref().and_then(|m| m.get(chunk)) {
+                    s.out.push(id);
+                    return false;
+                }
+            }
+            s.cut_probe = s.cut_probe.wrapping_add(1);
+            if s.cut_miss <= MAX_MISS || s.cut_probe & 63 == 0 {
+                if let Some(cf) = self.cut_filter(s, end - pos) {
+                    let (done, nb, nc) = self.emit_cut3(cf, bytes, pos, end, n, off, s);
+                    if nb != 0 {
+                        s.cut_miss = ((s.cut_miss as u32 * 7 + 256 * (nb - nc) / nb) / 8) as u16;
+                    }
+                    if done {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.process_chunk(chunk, s, Merge::Auto);
+        false
+    }
+
+    /// Encode `bytes[pos..end]` (a run of 3-byte characters from offset
+    /// `off`) through its cut points. Returns (emitted, positions tested, cuts
+    /// found); nothing is emitted without a cut. Pass 1 tests every third
+    /// position (branch-free collection of the cuts); pass 2 hashes each
+    /// multi-character piece and prefetches its learned-table slot; pass 3
+    /// emits the pieces in order: one character from the filter's
+    /// per-character table, a longer piece from the learned table.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cut3(&self, cf: &cut::Cut3, bytes: &[u8], pos: usize, end: usize, n: usize, off: usize, s: &mut Scratch) -> (bool, u32, u32) {
+        let buf = &bytes[..n];
+        let len = end - pos;
+        s.cuts.clear();
+        s.cuts.reserve(len / 3 + 2);
+        let cp = s.cuts.as_mut_ptr();
+        let mut nc = 0usize;
+        let first = pos + off + 3;
+        let mut p = first;
+        while p + 3 <= end {
+            let win = if p + 5 <= n {
+                // SAFETY: p - 3 + 8 <= n == buf.len().
+                u64::from_le(unsafe { (buf.as_ptr().add(p - 3) as *const u64).read_unaligned() })
+            } else {
+                buf[p - 3..p + 3].iter().rev().fold(0u64, |x, &v| x << 8 | v as u64)
+            };
+            let c = cf.is_cut_win(buf, p, win);
+            // SAFETY: at most len / 3 positions are tested; room for len / 3 + 2.
+            unsafe { *cp.add(nc) = (p - pos) as u32 };
+            nc += c as usize;
+            p += 3;
+        }
+        let nb = ((p - first) / 3) as u32;
+        if nc == 0 {
+            return (false, nb, 0);
+        }
+        // SAFETY: nc <= nb <= len / 3, so slot nc is in the reservation.
+        unsafe {
+            *cp.add(nc) = len as u32;
+            s.cuts.set_len(nc + 1);
+        }
+        let view = self.learned.view();
+        s.piece_keys.clear();
+        let mut a = 0usize;
+        for i in 0..nc + 1 {
+            let e = s.cuts[i] as usize;
+            let plen = e - a;
+            if plen != 3 && plen <= chunk_table::MAX_KEY {
+                let (lo, hi) = chunk_table::pack_at(buf, pos + a, plen);
+                let addr = view.slot_addr(chunk_table::hash(lo, hi));
+                chunk_table::prefetch(addr as *const u8);
+                s.piece_keys.push((lo, hi, addr));
+            }
+            a = e;
+        }
+        s.out.reserve(len / 2 + 8);
+        let (mut a, mut j) = (0usize, 0usize);
+        for i in 0..nc + 1 {
+            let e = s.cuts[i] as usize;
+            let (pa, pe, plen) = (pos + a, pos + e, e - a);
+            a = e;
+            if plen == 3 {
+                let w = if pa + 4 <= n {
+                    // SAFETY: pa + 4 <= n == buf.len().
+                    u32::from_le(unsafe { (buf.as_ptr().add(pa) as *const u32).read_unaligned() })
+                } else {
+                    buf[pa] as u32 | (buf[pa + 1] as u32) << 8 | (buf[pa + 2] as u32) << 16
+                };
+                if cut::is_char3(w) {
+                    let ci = cut::char_index(w);
+                    let t = cf.char_tok(ci);
+                    if t.wrapping_sub(1) < cut::CHAR_MULTI - 1 {
+                        s.out.push(t - 1);
+                        continue;
+                    }
+                    let st = s.out.len();
+                    self.merge_chunk(&bytes[pa..pe], s, Merge::Auto);
+                    if t == 0 {
+                        cf.set_char_tok(ci, if s.out.len() == st + 1 { s.out[st] + 1 } else { cut::CHAR_MULTI });
+                    }
+                    continue;
+                }
+            }
+            if plen > chunk_table::MAX_KEY {
+                self.merge_chunk(&bytes[pa..pe], s, Merge::Auto);
+                continue;
+            }
+            let st = s.out.len();
+            if plen == 3 {
+                self.emit_chunk_impl::<true>(bytes, pa, pe, n, s);
+            } else {
+                let (lo, hi, addr) = s.piece_keys[j];
+                j += 1;
+                if s.out.capacity() - st < 8 {
+                    s.out.reserve(len - a + 8);
+                }
+                // SAFETY: room for 8 tokens at st; the view's table stays alive.
+                match unsafe { view.emit_inline_at(lo, hi, addr, s.out.as_mut_ptr().add(st)) } {
+                    chunk_table::InlineHit::Hit(t) => unsafe { s.out.set_len(st + t) },
+                    chunk_table::InlineHit::Empty => self.emit_chunk_fresh(&bytes[pa..pe], lo, hi, s),
+                    chunk_table::InlineHit::Spilled => self.emit_chunk_impl::<true>(bytes, pa, pe, n, s),
+                }
+            }
+            // Under `ignore_merges` a cached single token may be the whole-chunk
+            // shortcut's answer; a piece takes it only if the merge agrees.
+            if let Some(se) = cf.self_enc() {
+                if s.out.len() == st + 1 {
+                    let t = s.out[st];
+                    if !cut::self_encodes(se, t, || self.token_merges_to_self(t, s)) {
+                        s.out.truncate(st);
+                        self.merge_chunk(&bytes[pa..pe], s, Merge::Auto);
+                    }
+                }
+            }
+        }
+        (true, nb, nc as u32)
+    }
+
+    /// Does token `t`'s own byte string merge back to just `t`?
+    fn token_merges_to_self(&self, t: u32, s: &mut Scratch) -> bool {
+        let Some(&(off, len)) = self.byte_span.get(t as usize) else { return false };
+        let st = s.out.len();
+        self.merge_chunk(&self.byte_arena[off as usize..(off + len) as usize], s, Merge::Auto);
+        let ok = s.out.len() == st + 1 && s.out[st] == t;
+        s.out.truncate(st);
+        ok
     }
 
     /// Character folding (exact for ANY merge table, monotonic or not).
@@ -4418,6 +6699,16 @@ impl Tokenizer {
                     return;
                 }
             }
+        }
+        self.merge_chunk(chunk, s, mode);
+    }
+
+    /// The plain merge of `chunk`, without the whole-chunk vocabulary
+    /// shortcut of `ignore_merges` models.
+    #[inline(always)]
+    fn merge_chunk(&self, chunk: &[u8], s: &mut Scratch, mode: Merge) {
+        if chunk.is_empty() {
+            return;
         }
         // Character folding: a chunk with foldable multi-byte characters enters
         // BPE with each of them as one symbol (2-3x fewer symbols for CJK). On
@@ -5006,20 +7297,37 @@ impl Tokenizer {
         }
     }
 
+    /// Use the vector pipeline (`engine.rs`)?
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn wide_on() -> bool {
+        #[cfg(test)]
+        if perf::NO_WIDE.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        Self::avx512_ok()
+    }
+
     /// Hot loop over `bytes[start..stop]` (Merge::Auto). `stop` must be a chunk
     /// boundary of the full-buffer scan; scanning always sees the WHOLE buffer, so
     /// look-ahead rules (`\s+(?!\S)`) behave exactly as in an unsplit encode.
     #[inline]
     fn encode_range(&self, bytes: &[u8], start: usize, stop: usize, s: &mut Scratch) {
-        const PIPE_MIN_BYTES: usize = 1024;
+        // Below this many bytes the chunks are looked up one by one: on ARM the
+        // batch set-up of the pipeline costs more than its prefetches save. On
+        // x86-64 it is ahead from the first bytes on.
+        const PIPE_MIN_BYTES: usize = if cfg!(target_arch = "x86_64") { 1 } else { 1024 };
         let n = bytes.len();
         // 64-byte block scanner (identical boundaries, see blockscan.rs).
         #[cfg(test)]
         let pipe = !perf::NO_PIPE.load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
         let pipe = true;
-        // Short ranges resolve immediately: the pipeline's batch setup costs
-        // more than its prefetch lead saves below ~1 KB.
+        #[cfg(target_arch = "x86_64")]
+        if pipe && stop - start >= WIDE_MIN_BYTES && n <= u32::MAX as usize && Self::wide_on() {
+            self.encode_range_wide(bytes, start, stop, s);
+            return;
+        }
         if pipe && stop - start >= PIPE_MIN_BYTES {
             const CAP: usize = 256;
             #[cfg(test)]
@@ -5632,6 +7940,10 @@ impl Tokenizer {
         bad_bytes: &mut dyn FnMut(usize),
         bad_wide: &mut dyn FnMut(usize),
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if Self::wide_on() {
+            return self.encode_fast_slice_wide::<SPECIAL, WANT_OUTPUT>(items, base_doc, s, doc_counts, bad_bytes, bad_wide);
+        }
         const CAP: usize = 256;
         let mut buf = [std::mem::MaybeUninit::<PipeRec>::uninit(); CAP + blockscan::SCAN_SLACK + X86_PF_DIST];
         let mut ends = [0u32; CAP + blockscan::SCAN_SLACK];
@@ -5900,13 +8212,10 @@ impl Tokenizer {
         s.utf8 = ubuf;
     }
 
-    /// Shared decoupled look-back parallel task executor & scatter engine.
-    ///
-    /// Workers dynamically claim tasks `0..ntask`, encode each into `s.out` via
-    /// `encode_task(k, s, &mut local)`, publish `counts[k]`, and either copy
-    /// straight into `out[base..base+cnt]` when every predecessor is done or
-    /// park the buffer in `stash[k]` for a helper / final parallel scatter.
-    /// Used by `encode_fast_short_t`, `encode_fused_sep_t`, and `encode_src_t`.
+    /// Run `ntask` tasks on `nt` threads and join their tokens in order (see
+    /// `ordered.rs`). `encode_task(k, s, &mut local)` appends those of task `k`
+    /// to the empty `s.out`; `cap` is a likely bound for all of them. Without
+    /// `want_output` the tokens are dropped.
     #[allow(clippy::too_many_arguments)]
     fn run_decoupled_tasks<O: OutTok, W>(
         &self,
@@ -5918,175 +8227,319 @@ impl Tokenizer {
         init_worker: impl Fn() -> W + Sync,
         encode_task: impl Fn(usize, &mut Scratch, &mut W) + Sync,
     ) -> Vec<O> {
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-        const UNK: u64 = u64::MAX;
-        let cap = if want_output { cap } else { 0 };
-        let mut out: Vec<O> = Vec::with_capacity(cap);
-        if want_output {
-            chunk_table::advise_hugepage(out.as_mut_ptr() as *mut u8, cap * std::mem::size_of::<O>());
-        }
-        struct SendPtr<P>(*mut P);
-        // SAFETY: tasks write disjoint index ranges through these pointers.
-        unsafe impl<P> Sync for SendPtr<P> {}
-        impl<P> SendPtr<P> {
-            fn get(&self) -> *mut P {
-                self.0
-            }
-        }
-        let out_ptr = SendPtr(out.as_mut_ptr());
-        let counts: Vec<AtomicU64> = (0..ntask).map(|_| AtomicU64::new(UNK)).collect();
-        let incl: Vec<AtomicU64> = (0..ntask).map(|_| AtomicU64::new(UNK)).collect();
-        let placed: Vec<AtomicBool> = (0..ntask).map(|_| AtomicBool::new(false)).collect();
-        let stash: Vec<std::sync::Mutex<Option<Vec<u32>>>> =
-            (0..ntask).map(|_| std::sync::Mutex::new(None)).collect();
-        let pool: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
-        fn lock(m: &std::sync::Mutex<Option<Vec<u32>>>) -> std::sync::MutexGuard<'_, Option<Vec<u32>>> {
-            m.lock().unwrap_or_else(|e| e.into_inner())
-        }
-        let next = AtomicUsize::new(0);
-
-        let look_back = |k: usize| -> Option<u64> {
-            let mut sum = 0u64;
-            let mut j = k;
-            while j > 0 {
-                let i = j - 1;
-                let p = incl[i].load(Acquire);
-                if p != UNK {
-                    return Some(p + sum);
-                }
-                let c = counts[i].load(Acquire);
-                if c == UNK {
-                    return None;
-                }
-                sum += c;
-                j = i;
-            }
-            Some(sum)
-        };
-        let place = |k: usize, base: u64| -> bool {
-            let mut g = lock(&stash[k]);
-            let len = g.as_ref().expect("parked").len();
-            if base == UNK || base as usize + len > cap {
-                placed[k].store(false, Release);
-                return false;
-            }
-            let v = g.take().expect("parked");
-            drop(g);
-            incl[k].store(base + len as u64, Release);
-            // SAFETY: [base, base+len) is task k's exclusive range within cap;
-            // the claim on placed[k] makes this the only writer.
-            unsafe { O::put(&v, out_ptr.get().add(base as usize)) };
-            pool.lock().unwrap_or_else(|e| e.into_inner()).push(v);
-            true
-        };
-
+        let ord = ordered::Ordered::<O>::new(ntask, if want_output { cap } else { 0 }, nt);
         let worker = || {
             self.with_scratch(|s| {
                 let saved = std::mem::take(&mut s.out);
                 let mut local = init_worker();
+                if want_output {
+                    let mut spare = std::mem::take(&mut s.task_out);
+                    ord.work(&mut spare, |k, v| {
+                        std::mem::swap(&mut s.out, v);
+                        encode_task(k, s, &mut local);
+                        std::mem::swap(&mut s.out, v);
+                    });
+                    s.keep_task_out(spare);
+                } else {
+                    while let Some(k) = ord.take() {
+                        s.out.clear();
+                        encode_task(k, s, &mut local);
+                    }
+                }
+                s.out = saved;
+            })
+        };
+        Self::on_threads(num_threads, nt, ntask, worker);
+        if want_output { ord.finish() } else { Vec::new() }
+    }
+
+    /// Run `f`, which shares out `ntask` tasks, on up to `nt` threads
+    /// (`num_threads` as the caller of a batch method gave it).
+    fn on_threads(num_threads: usize, nt: usize, ntask: usize, f: impl Fn() + Sync) {
+        let pool = if num_threads == 0 || nt <= 1 { None } else { fixed_pool(nt) };
+        team::run(nt.min(ntask).saturating_sub(1), pool.as_deref(), &f);
+    }
+
+    /// Run `task(0..ntask)`, each on one of `nt` threads and with an empty
+    /// `s.out`, whose contents are dropped afterwards.
+    fn run_tasks(&self, ntask: usize, num_threads: usize, nt: usize, task: impl Fn(usize, &mut Scratch) + Sync) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let next = AtomicUsize::new(0);
+        let worker = || {
+            self.with_scratch(|s| {
+                let buf = s.task_out.pop().unwrap_or_default();
+                let saved = std::mem::replace(&mut s.out, buf);
                 loop {
                     let k = next.fetch_add(1, Relaxed);
                     if k >= ntask {
                         break;
                     }
                     s.out.clear();
-                    encode_task(k, s, &mut local);
-                    let cnt = s.out.len() as u64;
-                    counts[k].store(cnt, Release);
-                    if !want_output {
-                        continue;
-                    }
-                    let mut ready = false;
-                    if let Some(base) = look_back(k) {
-                        if (base + cnt) as usize <= cap {
-                            incl[k].store(base + cnt, Release);
-                            unsafe { O::put(&s.out, out_ptr.get().add(base as usize)) };
-                            placed[k].store(true, Release);
-                            ready = true;
-                        }
-                    }
-                    if !ready {
-                        let c = s.out.capacity();
-                        let spare = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                        let mut spare = spare.unwrap_or_else(|| Vec::with_capacity(c));
-                        spare.clear();
-                        *lock(&stash[k]) = Some(std::mem::replace(&mut s.out, spare));
-                        match look_back(k) {
-                            Some(base) if !placed[k].swap(true, AcqRel) && place(k, base) => {}
-                            _ => continue,
-                        }
-                    }
-                    // Help forward: place parked successors whose offset is now known.
-                    let mut j = k + 1;
-                    while j < ntask && !placed[j].load(Acquire) && lock(&stash[j]).is_some() {
-                        let base = incl[j - 1].load(Acquire);
-                        if base == UNK || placed[j].swap(true, AcqRel) {
-                            break;
-                        }
-                        if !place(j, base) {
-                            break;
-                        }
-                        j += 1;
-                    }
+                    task(k, s);
                 }
-                s.out = saved;
+                let buf = std::mem::replace(&mut s.out, saved);
+                s.keep_task_out(vec![buf]);
             })
         };
-        if num_threads == 0 {
-            rayon::broadcast(|_| worker());
-        } else {
-            match fixed_pool(nt) {
-                Some(pool) => pool.install(|| { rayon::broadcast(|_| worker()); }),
-                None => { rayon::broadcast(|_| worker()); }
+        Self::on_threads(num_threads, nt, ntask, worker);
+    }
+
+    /// More tokens than are likely in texts of `len` units with this
+    /// [`FastItem::work`]: 2 for 3 letters of ASCII, 4 for 3 Chinese characters.
+    fn likely_tokens(len: usize, work: usize) -> usize {
+        len / 3 * 2 + work.saturating_sub(len) / 9 * 2
+    }
+
+    /// The least [`FastItem::work`] that is worth waking other threads for.
+    const PAR_MIN_WORK: usize = 48 << 10;
+
+    /// The work of one task out of `work` for `nt` threads, at most `max`: small
+    /// enough for all threads to finish at about the same time.
+    fn task_unit(work: usize, nt: usize, max: usize) -> usize {
+        (work / (nt * 32)).clamp(1 << 14, max).min((work / (nt * 4)).max(1 << 12))
+    }
+
+    /// Ranges of `items` with about `unit` of the `work` each, if `lim` units
+    /// of an item are read.
+    fn cut_tasks(items: &[FastItem], work: usize, unit: usize, lim: usize) -> Vec<(usize, usize)> {
+        let mut v = Vec::with_capacity(work / unit + 4);
+        let (mut st, mut acc) = (0usize, 0usize);
+        for (i, it) in items.iter().enumerate() {
+            acc += it.work(lim);
+            if acc >= unit {
+                v.push((st, i + 1));
+                st = i + 1;
+                acc = 0;
             }
         }
-        if !want_output {
-            return Vec::new();
+        if st < items.len() {
+            v.push((st, items.len()));
         }
-        let mut pref = Vec::with_capacity(ntask + 1);
-        pref.push(0usize);
-        for c in &counts {
-            let last = *pref.last().unwrap();
-            pref.push(last + c.load(Relaxed) as usize);
+        v
+    }
+
+    /// Start with the longest documents, so that none is left for the end.
+    fn long_first(items: &[FastItem], tasks: &mut [(usize, usize)]) {
+        if items.iter().any(|it| it.len() >= SPLIT_MIN) {
+            tasks.sort_by_cached_key(|&(lo, hi)| std::cmp::Reverse(items[lo..hi].iter().map(|it| it.len()).max()));
         }
-        let total = pref[ntask];
-        let stashed: Vec<(usize, Vec<u32>)> = stash
-            .into_iter()
-            .enumerate()
-            .filter_map(|(k, v)| v.into_inner().unwrap_or_else(|e| e.into_inner()).map(|v| (k, v)))
-            .collect();
-        #[cfg(test)]
-        if std::env::var("TT_DIAG").is_ok() {
-            let fin = stashed.iter().filter(|(k, _)| !placed[*k].load(Relaxed)).count();
-            eprintln!("diag: tasks {ntask} | parked {} | final-pass {fin} | total {total} cap {cap}", stashed.len());
+    }
+
+    /// May every document of `batch` be encoded in one piece? With several
+    /// threads, one that is longer than `1/part` of a thread's share of the
+    /// text would keep the others waiting (`part` is 1 for tasks that are
+    /// sorted by `long_first`).
+    fn whole_docs(&self, batch: &FastBatch, num_threads: usize, part: usize) -> bool {
+        let max = batch.max_len;
+        max < SPLIT_MIN
+            || (max < 1 << 26
+                && self.normalizer.is_ascii_identity()
+                && self.items_pipe_ok()
+                && (num_threads == 1 || max <= batch.total_len / (part * Self::threads_for(num_threads))))
+    }
+
+    /// Threads to use for `num_threads` of a batch method.
+    fn threads_for(num_threads: usize) -> usize {
+        if num_threads == 0 { rayon::current_num_threads() } else { num_threads.min(1024) }.max(1)
+    }
+
+    /// `list[list[int]]` for the documents of [`Self::encode_fast_short_t`]
+    /// in one pass: each task writes its tokens into the storage of the lists
+    /// while they are in its cache. The second list holds the masks of
+    /// `frame`. `None` where this is not possible.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    #[allow(clippy::type_complexity)]
+    fn encode_fast_short_lists<'py, const SPECIAL: bool>(
+        &self,
+        py: Python<'py>,
+        batch: &FastBatch<'py>,
+        num_threads: usize,
+        frame: RowFrame,
+    ) -> Option<Result<(Bound<'py, PyList>, Option<Bound<'py, PyList>>), BadInput>> {
+        use pyo3::ffi;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let items = &batch.items[..];
+        let cap = frame.budget.map(|b| (b, frame.trunc_left)).filter(|_| frame.early);
+        let lim = cap.map_or(usize::MAX, Self::read_limit);
+        let (total_len, work) = match cap {
+            Some(_) => items.iter().fold((0, 0), |(n, w), it| (n + it.len().min(lim), w + it.work(lim))),
+            None => (batch.total_len, batch.work),
+        };
+        let large = work >= Self::PAR_MIN_WORK;
+        if !large && total_len < 512 * items.len() {
+            // CPython has a faster allocator for a few short lists
+            return None;
         }
-        if total <= cap {
-            let dst = SendPtr(out.as_mut_ptr());
-            stashed.par_iter().filter(|(k, _)| !placed[*k].load(Relaxed)).for_each(|(k, v)| {
-                unsafe { O::put(v, dst.get().add(pref[*k])) };
-            });
-            unsafe { out.set_len(total) };
-            return out;
+        let raw = raw_obj::current(py)?;
+        let pool = self.ints(py).pool?;
+        let nt = if large && num_threads != 1 && parallel_ok() { Self::threads_for(num_threads) } else { 1 };
+        // the tokens of a task and what is made of them fit in the cache
+        let mut tasks = Self::cut_tasks(items, work, if nt == 1 { 1 << 17 } else { Self::task_unit(work, nt, 1 << 18) }, lim);
+        if nt > 1 && cap.is_none() {
+            Self::long_first(items, &mut tasks);
         }
-        let mut exact: Vec<O> = Vec::with_capacity(total);
-        let mut by_task: Vec<Option<&Vec<u32>>> = vec![None; ntask];
-        for (k, v) in &stashed {
-            by_task[*k] = Some(v);
+        /// storage of a list and of its mask (null: not made yet), and their
+        /// length; for a short list, where its ids are (first an offset in
+        /// `short` of its task)
+        #[derive(Clone, Copy)]
+        struct Row {
+            ids: *mut *mut ffi::PyObject,
+            mask: *mut *mut ffi::PyObject,
+            n: usize,
         }
-        let edst = SendPtr(exact.as_mut_ptr());
-        let osrc = SendPtr(out.as_ptr() as *mut O);
-        (0..ntask).into_par_iter().for_each(|k| {
-            let len = pref[k + 1] - pref[k];
-            let dst = unsafe { edst.get().add(pref[k]) };
-            match by_task[k] {
-                Some(v) => unsafe { O::put(v, dst) },
-                None => unsafe {
-                    std::ptr::copy_nonoverlapping(osrc.get().add(pref[k]) as *const O, dst, len)
-                },
-            }
+        // CPython has a fast allocator of its own up to 512 bytes, for which
+        // the GIL is needed
+        const SHORT: usize = 512 / std::mem::size_of::<usize>();
+        // a mask is quickly filled: only long ones are worth the way to
+        // another thread and back
+        const SHORT_MASK: usize = 4096;
+        let mut rows = vec![Row { ids: std::ptr::null_mut(), mask: std::ptr::null_mut(), n: 0 }; items.len()];
+        // SAFETY: plain addresses; a task writes the rows of its own documents
+        unsafe impl Send for Row {}
+        let RowFrame { prefix, suffix, budget, trunc_left, mask, .. } = frame;
+        let to = Slots(rows.as_mut_ptr());
+        // rows with ids outside the pool, which need the GIL
+        let outside: std::sync::Mutex<Vec<(usize, Vec<u32>)>> = std::sync::Mutex::new(Vec::new());
+        // the ids of the short lists of each task
+        let shorts: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
+        let (bad_doc, bad_wide) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
+        self.maybe_detach(py, work, || {
+            self.run_tasks(tasks.len(), num_threads, nt, |k, s| {
+                let (lo, hi) = tasks[k];
+                let mut counts = std::mem::take(&mut s.task_counts);
+                counts.clear();
+                counts.resize(hi - lo, 0);
+                if cap.is_some() {
+                    let mut wide_buf = Vec::new();
+                    for (i, c) in counts.iter_mut().enumerate() {
+                        let before = s.out.len();
+                        match self.encode_item_cap(items[lo + i], lo + i, SPECIAL, cap, &mut wide_buf, s) {
+                            Ok(()) => {}
+                            Err(BadInput::Wide(d)) => _ = bad_wide.fetch_min(d, Relaxed),
+                            Err(BadInput::Bytes(d)) => _ = bad_doc.fetch_min(d, Relaxed),
+                        }
+                        *c = s.out.len() - before;
+                    }
+                } else {
+                    self.encode_fast_slice_piped::<SPECIAL, true>(
+                        &items[lo..hi],
+                        lo,
+                        s,
+                        &mut counts,
+                        &mut |d| { bad_doc.fetch_min(d, Relaxed); },
+                        &mut |d| { bad_wide.fetch_min(d, Relaxed); },
+                    );
+                }
+                let mut rest = &s.out[..];
+                let around = prefix.len() + suffix.len();
+                let len = |c: usize| around + budget.map_or(c, |b| c.min(b));
+                let mut short = Vec::with_capacity(counts.iter().map(|&c| len(c)).filter(|&n| n <= SHORT).sum());
+                for (i, &c) in counts.iter().enumerate() {
+                    let ids;
+                    (ids, rest) = rest.split_at(c);
+                    let n = len(c);
+                    let keep = n - around;
+                    let ids = if trunc_left { &ids[c - keep..] } else { &ids[..keep] };
+                    if n <= SHORT {
+                        let at = short.len();
+                        for part in [prefix, ids, suffix] {
+                            short.extend_from_slice(part);
+                        }
+                        // SAFETY: row `lo + i` is ours
+                        unsafe { to.at(lo + i).write(Row { ids: at as *mut _, mask: std::ptr::null_mut(), n }) };
+                        continue;
+                    }
+                    // SAFETY: new storage for `n` items; row `lo + i` is ours
+                    unsafe {
+                        let p = raw.items(n);
+                        let mut at = p;
+                        let mut all = true;
+                        for part in [prefix, ids, suffix] {
+                            if !part.is_empty() {
+                                all &= pool.fill(part, at);
+                                at = at.add(part.len());
+                            }
+                        }
+                        if !all {
+                            outside.lock().unwrap_or_else(|e| e.into_inner()).push((lo + i, [prefix, ids, suffix].concat()));
+                        }
+                        let ones = if mask && n > SHORT_MASK { raw.items(n) } else { std::ptr::null_mut() };
+                        if !ones.is_null() {
+                            pool.fill_same(1, ones, n);
+                        }
+                        to.at(lo + i).write(Row { ids: p, mask: ones, n });
+                    }
+                }
+                if !short.is_empty() {
+                    for i in lo..hi {
+                        // SAFETY: as above; the ids stay where they are
+                        unsafe {
+                            let row = &mut *to.at(i);
+                            if row.n <= SHORT {
+                                row.ids = short.as_ptr().add(row.ids as usize) as *mut _;
+                            }
+                        }
+                    }
+                    shorts.lock().unwrap_or_else(|e| e.into_inner()).push(short);
+                }
+                s.task_counts = counts;
+            })
         });
-        unsafe { exact.set_len(total) };
-        exact
+        let bad = match (bad_wide.into_inner(), bad_doc.into_inner()) {
+            (usize::MAX, usize::MAX) => None,
+            (usize::MAX, d) => Some(BadInput::Bytes(d)),
+            (d, _) => Some(BadInput::Wide(d)),
+        };
+        if let Some(bad) = bad {
+            for row in rows.iter().filter(|r| r.n > SHORT) {
+                // SAFETY: nobody else has them
+                unsafe {
+                    raw_obj::free_items(row.ids);
+                    raw_obj::free_items(row.mask);
+                }
+            }
+            return Some(Err(bad));
+        }
+        // SAFETY: every slot holds an owned (immortal) int once the rows in
+        // `outside` are complete; the GIL is held
+        unsafe {
+            for (row, ids) in outside.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Self::fill_outside(pool, &ids, rows[row].ids);
+            }
+            let new_list = |n: usize| {
+                let l = ffi::PyList_New(n as ffi::Py_ssize_t);
+                assert!(!l.is_null(), "list alloc");
+                (l, (*(l as *mut ffi::PyListObject)).ob_item)
+            };
+            let outer = new_list(rows.len()).0;
+            let masks = mask.then(|| new_list(rows.len()).0);
+            for (i, row) in rows.iter().enumerate() {
+                let ones = || {
+                    let (l, items) = new_list(row.n);
+                    pool.fill_same(1, items, row.n);
+                    l
+                };
+                let m = mask.then(|| if row.mask.is_null() { ones() } else { raw.list(row.mask, row.n) });
+                let l = if row.n > SHORT {
+                    raw.list(row.ids, row.n)
+                } else {
+                    let (l, items) = new_list(row.n);
+                    let ids: &[u32] = if row.n == 0 { &[] } else { std::slice::from_raw_parts(row.ids as *const u32, row.n) };
+                    if !pool.fill(ids, items) {
+                        Self::fill_outside(pool, ids, items);
+                    }
+                    l
+                };
+                untrack_int_list(l);
+                ffi::PyList_SET_ITEM(outer, i as ffi::Py_ssize_t, l);
+                if let (Some(m), Some(masks)) = (m, masks) {
+                    untrack_int_list(m);
+                    ffi::PyList_SET_ITEM(masks, i as ffi::Py_ssize_t, m);
+                }
+            }
+            let own = |l| Bound::from_owned_ptr(py, l).cast_into_unchecked();
+            Some(Ok((own(outer), masks.map(own))))
+        }
     }
 
     /// Zero-`plan()` batch engine for `list[str]` / `list[bytes]` where every
@@ -6097,6 +8550,7 @@ impl Tokenizer {
         &self,
         items: &[FastItem],
         total_len: usize,
+        work: usize,
         num_threads: usize,
         want_output: bool,
     ) -> Result<(Vec<O>, Vec<usize>), BadInput> {
@@ -6108,27 +8562,11 @@ impl Tokenizer {
         let mut doc_counts = vec![0usize; n];
         let bad_doc = AtomicUsize::new(usize::MAX);
         let bad_wide = AtomicUsize::new(usize::MAX);
-        let nt = if num_threads == 0 {
-            rayon::current_num_threads()
-        } else {
-            num_threads.min(1024)
-        }
-        .max(1);
-
-        let tasks: Vec<(usize, usize)> = if nt > 1 && total_len >= (1 << 16) && parallel_ok() {
-            let unit = (total_len / (nt * 32)).clamp(1 << 16, 1 << 20);
-            let mut v = Vec::with_capacity(total_len / unit + 4);
-            let (mut st, mut acc) = (0usize, 0usize);
-            for (i, it) in items.iter().enumerate() {
-                acc += it.len();
-                if acc >= unit {
-                    v.push((st, i + 1));
-                    st = i + 1;
-                    acc = 0;
-                }
-            }
-            if st < n {
-                v.push((st, n));
+        let nt = Self::threads_for(num_threads);
+        let tasks = if nt > 1 && work >= Self::PAR_MIN_WORK && parallel_ok() {
+            let mut v = Self::cut_tasks(items, work, Self::task_unit(work, nt, 1 << 20), usize::MAX);
+            if !want_output {
+                Self::long_first(items, &mut v);
             }
             v
         } else {
@@ -6139,9 +8577,11 @@ impl Tokenizer {
             let raw = self.with_scratch(|s| {
                 let saved = std::mem::take(&mut s.out);
                 if want_output {
-                    let cap = total_len / 2 + 16;
-                    s.out.reserve(cap);
-                    chunk_table::advise_hugepage(s.out.as_mut_ptr() as *mut u8, cap * 4);
+                    let (out, used) = spare::vec(Self::likely_tokens(total_len, work) / 4 * 3 + 16);
+                    s.out = out;
+                    if used == 0 {
+                        chunk_table::advise_hugepage(s.out.as_mut_ptr() as *mut u8, s.out.capacity() * 4);
+                    }
                 }
                 if want_output {
                     self.encode_fast_slice_piped::<SPECIAL, true>(
@@ -6174,7 +8614,7 @@ impl Tokenizer {
             let dc_ptr = DcPtr(doc_counts.as_mut_ptr());
             self.run_decoupled_tasks::<O, ()>(
                 tasks.len(),
-                total_len * 2 / 3 + 4096,
+                Self::likely_tokens(total_len, work) + 4096,
                 num_threads,
                 nt,
                 want_output,
@@ -6228,6 +8668,10 @@ impl Tokenizer {
         bad_bytes: &mut dyn FnMut(u32),
         bad_wide: &mut dyn FnMut(u32),
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if Self::wide_on() {
+            return self.encode_items_wide::<WANT_OUTPUT>(texts, norm, trusted, items, s, counts, bad_bytes, bad_wide);
+        }
         const CAP: usize = 256;
         let mut buf = [std::mem::MaybeUninit::<PipeRec>::uninit(); CAP + blockscan::SCAN_SLACK + X86_PF_DIST];
         let mut ends = [0u32; CAP + blockscan::SCAN_SLACK];
@@ -6530,7 +8974,9 @@ impl Tokenizer {
                 let st = s.out.len();
                 #[cfg(test)]
                 perf::LONG_MERGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.process_chunk(key, s, Merge::Auto);
+                if self.process_long(bytes, pos, end, n, s) && !self.door.seen(h) {
+                    return;
+                }
                 let (out, lc) = (&s.out, &mut s.long_cache);
                 let res = &out[st..];
                 if !self.long_table.put(k, h, res) {
@@ -6635,7 +9081,9 @@ impl Tokenizer {
                         let st = s.out.len();
                         #[cfg(test)]
                         perf::LONG_MERGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.process_chunk(key, s, Merge::Auto);
+                        if self.process_long(bytes, pos, end, n, s) && !self.door.seen(h) {
+                            return;
+                        }
                         let (out, lc) = (&s.out, &mut s.long_cache);
                         let res = &out[st..];
                         if !self.long_table.put(k, h, res) {
@@ -6663,7 +9111,9 @@ impl Tokenizer {
             }
             #[cfg(test)]
             perf::LONG_MERGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.process_chunk(key, s, Merge::Auto);
+            if self.process_long(bytes, pos, end, n, s) && !self.door.seen(h) {
+                return;
+            }
             let (out, lc) = (&s.out, &mut s.long_cache);
             lc.put_h(self.uid, key, h, &out[st..]);
             let _ = self.spill.put_h(key, h, &out[st..]);
@@ -6777,7 +9227,7 @@ impl Tokenizer {
     }
 
     /// Exact cut points for one long document. Only BlockScan (`block`) allows
-    /// block_cut and han_cut; every pipeline also cuts before an ASCII letter
+    /// block_cut and letter_cut; every pipeline also cuts before an ASCII letter
     /// that follows '\n'. For deferred Unicode normalization (`unicode`) the byte
     /// after the letter must be ASCII or absent to rule out combining marks.
     /// `isolated`: each segment is encoded on its own (pre-tokenizer pipelines),
@@ -6790,8 +9240,8 @@ impl Tokenizer {
         while target < n {
             let lim = (target + seg).min(n);
             let mut found = if block { block_cut(b, target.max(1), lim) } else { None };
-            if block && !unicode && found.is_none() {
-                found = han_cut(b, target, lim);
+            if block && found.is_none() {
+                found = letter_cut(b, target, lim, !unicode);
             }
             let mut i = target.max(1) - 1;
             while found.is_none() && i + 1 < lim {
@@ -6834,6 +9284,16 @@ impl Tokenizer {
                 g.long_cache.claim(self.uid);
                 f(&mut g)
             }
+            Err(_) => f(&mut Scratch::default()),
+        })
+    }
+
+    /// [`Self::with_scratch`] for the buffers alone (decoding): the caches stay
+    /// with the tokenizer that has them.
+    #[inline]
+    fn with_buffers<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+        SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut g) => f(&mut g),
             Err(_) => f(&mut Scratch::default()),
         })
     }
@@ -6895,7 +9355,8 @@ impl Tokenizer {
         // Work-unit size: ~64 tasks per thread, between 64 KiB and 1 MiB. Bigger
         // units cut per-task overhead (hand-off, offset look-back, parking):
         // 2 GB on 14 threads, 64 KiB -> 1 MiB units: +9%; smaller inputs keep
-        // enough tasks to balance.
+        // enough tasks to balance. Below about 512 KiB per thread the units get
+        // smaller too, so that there is one for every thread.
         let total: usize = texts
             .iter()
             .zip(&norm)
@@ -6904,8 +9365,9 @@ impl Tokenizer {
                 _ => d.len(),
             })
             .sum();
-        let nt = if num_threads == 0 { rayon::current_num_threads() } else { num_threads }.max(1);
+        let nt = Self::threads_for(num_threads);
         let default_unit = (total / (nt * 64)).clamp(1 << 16, 1 << 20);
+        let default_unit = if nt == 1 { default_unit } else { default_unit.min((total / (nt * 8)).max(1 << 13)) };
         #[cfg(test)]
         let unit = std::env::var("TT_SEG")
             .ok()
@@ -6914,10 +9376,11 @@ impl Tokenizer {
         #[cfg(not(test))]
         let unit = default_unit;
         let (seg_bytes, task_bytes) = (unit, unit);
+        let split_min = SPLIT_MIN.min(4 * unit);
         let mut items: Vec<(u32, usize, usize, bool)> = Vec::with_capacity(texts.len());
         for (i, (t, d)) in texts.iter().zip(&norm).enumerate() {
             if let Src::Wide(w) = *t {
-                if splittable && w.len >= SPLIT_MIN {
+                if splittable && w.len >= split_min {
                     let pts = w.split_points(seg_bytes);
                     for win in pts.windows(2) {
                         items.push((i as u32, win[0], win[1], true));
@@ -6928,7 +9391,7 @@ impl Tokenizer {
                 continue;
             }
             let b: &[u8] = d;
-            if splittable && b.len() >= SPLIT_MIN {
+            if splittable && b.len() >= split_min {
                 if self.sp_fast_meta != SpFastMeta::None {
                     let pts = Self::split_points_sp(b, seg_bytes, &self.sp_cross_prev);
                     for w in pts.windows(2) {
@@ -7090,6 +9553,10 @@ impl Tokenizer {
         segs: &mut Vec<(usize, usize, usize, usize, usize, usize)>,
         doc_counts: &mut Vec<usize>,
     ) -> Option<usize> {
+        #[cfg(target_arch = "x86_64")]
+        if Self::wide_on() {
+            return self.encode_sep_wide::<WANT_OUTPUT>(chunk, sep, finder, trusted, s, doc_counts);
+        }
         const CAP: usize = 256;
         let mut buf = [std::mem::MaybeUninit::<PipeRec>::uninit(); CAP + blockscan::SCAN_SLACK + X86_PF_DIST];
         let mut ends = [0u32; CAP + blockscan::SCAN_SLACK];
@@ -7441,6 +9908,32 @@ impl Tokenizer {
     }
 
     fn encode_src_t<O: OutTok>(&self, texts: &[Src<'_>], num_threads: usize, want_output: bool) -> Result<(Vec<O>, Vec<usize>), BadInput> {
+        self.encode_src_after(texts, &[], num_threads, want_output)
+    }
+
+    /// Put more tokens into the end of `out`. `parts` are its last parts, the
+    /// last one first: how many tokens, and the one to put behind them. There
+    /// are `more` of those.
+    fn put_after(out: &mut Vec<u32>, more: usize, parts: impl Iterator<Item = (usize, Option<u32>)>) {
+        let mut from = out.len();
+        let mut to = from + more;
+        out.resize(to, 0);
+        for (n, id) in parts {
+            if from == to {
+                break;
+            }
+            if let Some(id) = id {
+                to -= 1;
+                out[to] = id;
+            }
+            out.copy_within(from - n..from, to - n);
+            (from, to) = (from - n, to - n);
+        }
+    }
+
+    /// [`Self::encode_src_t`] with the token `after[i]` behind those of text
+    /// `i`, for the first `after.len()` texts. The counts are without them.
+    fn encode_src_after<O: OutTok>(&self, texts: &[Src<'_>], after: &[u32], num_threads: usize, want_output: bool) -> Result<(Vec<O>, Vec<usize>), BadInput> {
         use std::sync::atomic::{AtomicUsize, Ordering::*};
         let defer_norm = self.parallel_unicode_norm();
         let (norm, items, tasks) = self.plan(texts, num_threads);
@@ -7454,14 +9947,18 @@ impl Tokenizer {
         let mut doc_counts = vec![0usize; texts.len()];
         let nt = if num_threads == 0 { rayon::current_num_threads() } else { num_threads.min(1024) };
         let piped = self.items_pipe_ok();
+        let likely = {
+            let len: usize = tasks.iter().map(|t| t.2).sum();
+            let wide = |t: &Src<'_>| if let Src::Wide(w) = t { w.len } else { 0 };
+            Self::likely_tokens(len, len + 3 * texts.iter().map(wide).sum::<usize>())
+        };
 
         if nt <= 1 || ntask <= 1 || !parallel_ok() {
             // serial: encode straight into the output (zero-copy for u32!)
             let out = self.with_scratch(|s| {
                 let saved = std::mem::take(&mut s.out);
-                let total_bytes: usize = tasks.iter().map(|t| t.2).sum();
                 if want_output {
-                    let cap = total_bytes / 2 + 16;
+                    let cap = likely / 4 * 3 + 16;
                     s.out.reserve(cap);
                     chunk_table::advise_hugepage(s.out.as_mut_ptr() as *mut u8, cap * 4);
                 }
@@ -7512,6 +10009,10 @@ impl Tokenizer {
                         }
                     }
                 }
+                if want_output && !after.is_empty() {
+                    let parts = doc_counts.iter().enumerate().rev();
+                    Self::put_after(&mut s.out, after.len(), parts.map(|(d, &n)| (n, after.get(d).copied())));
+                }
                 std::mem::replace(&mut s.out, saved)
             });
             let bw = bad_wide.load(Relaxed);
@@ -7528,7 +10029,6 @@ impl Tokenizer {
             return Ok((O::from_u32(out), doc_counts));
         }
 
-        let total_bytes: usize = tasks.iter().map(|t| t.2).sum();
         struct IcPtr(*mut u32);
         // SAFETY: tasks write disjoint `x..y` item ranges through `ic_ptr`.
         unsafe impl Sync for IcPtr {}
@@ -7539,7 +10039,7 @@ impl Tokenizer {
         let ic_ptr = IcPtr(item_counts.as_mut_ptr());
         let out = self.run_decoupled_tasks::<O, ()>(
             ntask,
-            total_bytes * 2 / 3 + 4096,
+            likely + after.len() + 4096,
             num_threads,
             nt,
             want_output,
@@ -7581,6 +10081,17 @@ impl Tokenizer {
                         // SAFETY: item x+ii belongs to task k only.
                         unsafe { *ic_ptr.get().add(x + ii) = (s.out.len() - before) as u32 };
                     }
+                }
+                if want_output && !after.is_empty() {
+                    // behind the last item of a text
+                    let id = |i: usize| {
+                        let d = items[i].0;
+                        after.get(d as usize).copied().filter(|_| items.get(i + 1).is_none_or(|it| it.0 != d))
+                    };
+                    let more = (x..y).filter(|&i| id(i).is_some()).count();
+                    // SAFETY: as above
+                    let n = |i: usize| unsafe { *ic_ptr.get().add(i) } as usize;
+                    Self::put_after(&mut s.out, more, (x..y).rev().map(|i| (n(i), id(i))));
                 }
             },
         );
@@ -7734,7 +10245,8 @@ impl Tokenizer {
     fn encode_one_p(&self, text: &str, mode: Merge, prepend: bool) -> Vec<u32> {
         // Long single documents: split at proven chunk boundaries and encode the
         // segments in parallel (nests fine inside a rayon batch — work stealing).
-        if mode == Merge::Auto && text.len() >= SPLIT_MIN && self.splittable() {
+        // (That always adds the prefix.)
+        if mode == Merge::Auto && text.len() >= SPLIT_MIN && self.splittable() && (prepend || self.sp_fast_meta == SpFastMeta::None) {
             return self.encode_split(text);
         }
         SCRATCH.with(|cell| match cell.try_borrow_mut() {
@@ -7894,61 +10406,84 @@ impl Tokenizer {
             self.encode_fragment_into(text, true, s);
             return;
         };
+        let last = self.each_special(ac, text, first, |part, id| {
+            self.encode_fragment_into(&text[part.clone()], part.start == 0, s);
+            s.out.push(id);
+        });
+        self.encode_fragment_into(&text[last..], last == 0, s);
+    }
+
+    /// `f(part, id)` for each special token of `text` with the (often empty)
+    /// part of the text between it and the one before. The first one is not
+    /// before `first`. Returns where the rest of the text begins.
+    #[inline]
+    fn each_special(&self, ac: &aho_corasick::AhoCorasick, text: &str, first: usize, mut f: impl FnMut(std::ops::Range<usize>, u32)) -> usize {
         debug_assert!(text.is_char_boundary(first));
-        let n = text.len();
         let mut last = 0usize;
         for m in ac.find_iter(&text[first..]) {
-            let ms = first + m.start();
-            let me = first + m.end();
-            if ms < last {
+            let (mut start, mut end) = (first + m.start(), first + m.end());
+            if start < last {
                 continue;
             }
             let pat = m.pattern().as_usize();
-            let (mut start, mut end) = (ms, me);
             if self.special_lstrip[pat] {
                 start = last + text[last..start].trim_end().len();
             }
             if self.special_rstrip[pat] {
-                end = n - text[end..].trim_start().len();
+                end = text.len() - text[end..].trim_start().len();
             }
-            if start > last {
-                self.encode_fragment_into(&text[last..start], last == 0, s);
-            }
-            s.out.push(self.special_ids[pat]);
+            f(last..start, self.special_ids[pat]);
             last = end;
         }
-        if last < n {
-            self.encode_fragment_into(&text[last..], last == 0, s);
-        }
+        last
     }
 
-    /// Special-token-aware encode of one string (no GIL handling) — shared by the
-    /// `encode_special` and `encode_special_batch` entry points. Uses `SpecialPrefilter`
-    /// to skip Aho-Corasick completely on plain text, and borrows `SCRATCH` once to
-    /// write all fragments + special IDs directly into one output `Vec`, honoring
-    /// Unicode `char::is_whitespace()` for HF `AddedToken` `lstrip`/`rstrip`.
-    fn encode_special_one(&self, text: &str) -> Vec<u32> {
-        if self.special_ac.is_none() || self.special_prefilter.find_first(text.as_bytes()).is_none()
-        {
-            return self.encode_one(text, Merge::Auto);
+    /// Is a text of `len` bytes, the only one of a call, worth several threads?
+    fn split_one(&self, len: usize) -> bool {
+        len >= SPLIT_MIN && self.splittable() && parallel_ok() && rayon::current_num_threads() > 1
+    }
+
+    /// Encode a long text (see [`Self::split_one`]) on several threads, with
+    /// its special tokens if `special`: the ids if `want_output`, and how many
+    /// there are. `None` if the parts of the text depend on each other.
+    fn encode_shared(&self, text: &str, special: bool, want_output: bool) -> Option<(Vec<u32>, usize)> {
+        let (mut parts, mut after, mut last) = (Vec::new(), Vec::new(), 0);
+        if let Some(ac) = self.special_ac.as_ref().filter(|_| special) {
+            if let Some(first) = self.special_prefilter.find_first(text.as_bytes()) {
+                if self.sp_fast_meta != SpFastMeta::None || !matches!(self.fast_pretok, FastPretok::BlockScan | FastPretok::Cjk) {
+                    return None;
+                }
+                last = self.each_special(ac, text, first, |part, id| {
+                    parts.push(Src::Str(&text[part]));
+                    after.push(id);
+                });
+            }
         }
-        let n = text.len();
-        let run = |s: &mut Scratch| -> Vec<u32> {
-            let saved = std::mem::take(&mut s.out);
-            s.out = Vec::with_capacity(n / 3 + 8);
-            self.encode_special_into(text, s);
-            std::mem::replace(&mut s.out, saved)
-        };
-        SCRATCH.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut s) => {
-                s.dyn_cache.claim(self.uid);
-                s.long_cache.claim(self.uid);
-                run(&mut s)
+        parts.push(Src::Str(&text[last..]));
+        let (ids, counts) = self.encode_src_after::<u32>(&parts, &after, 0, want_output).expect("a str is valid UTF-8");
+        Some((ids, after.len() + counts.iter().sum::<usize>()))
+    }
+
+    /// The ids of a text that is the only one of a call.
+    fn encode_alone(&self, text: &str, special: bool) -> Vec<u32> {
+        if self.split_one(text.len()) {
+            if let Some((ids, _)) = self.encode_shared(text, special, true) {
+                return ids;
             }
-            Err(_) => {
-                let mut s = Scratch::default();
-                run(&mut s)
+        }
+        self.with_scratch(|s| {
+            let need = text.len() / 3 + 8;
+            if s.out.capacity() < need {
+                s.out = Vec::with_capacity(need);
+            } else {
+                s.out.clear();
             }
+            if special {
+                self.encode_special_into(text, s);
+            } else {
+                self.encode_into(text, Merge::Auto, true, s);
+            }
+            std::mem::take(&mut s.out)
         })
     }
 
@@ -8747,7 +11282,7 @@ impl Tokenizer {
         let mut tasks = Vec::with_capacity((eff_work / unit).min(n) + 4);
         let (mut st, mut acc) = (0usize, 0usize);
         for (i, it) in items.iter().enumerate() {
-            acc += it.len().min(lim).max(1);
+            acc += it.work(lim).max(1);
             if acc >= unit {
                 tasks.push((st, i + 1));
                 st = i + 1;
@@ -8760,6 +11295,151 @@ impl Tokenizer {
         tasks
     }
 
+    /// Whether the tokens of a text up to a [`block_cut`] are the first ones of
+    /// the whole text, as `split_points` needs it too: `Some(true)` if only up to
+    /// a space between letters, which no normalization joins with a neighbour.
+    fn head_rule(&self, special: bool) -> Option<bool> {
+        if self.fast_pretok != FastPretok::BlockScan || self.singleton_eow.is_some() || (special && self.special_cut) {
+            return None;
+        }
+        if self.normalizer.is_identity() {
+            Some(false)
+        } else {
+            self.normalizer.is_unicode_only().then_some(true)
+        }
+    }
+
+    /// The beginning of a long `str` that is not ASCII, if it may be enough for
+    /// the first `cap` tokens ([`FastItem::head`]): if it has fewer, it is not.
+    fn head_text<'a>(&self, text: pyo3::Borrowed<'a, '_, PyAny>, cap: usize, special: bool) -> Option<Text<'a>> {
+        let spaces = self.head_rule(special)?;
+        let wide = WideStr::of(text).filter(|w| w.len <= FAST_LEN_MASK)?;
+        let tag = match wide.kind {
+            1 => FAST_WIDE1,
+            2 => FAST_WIDE2,
+            _ => FAST_WIDE4,
+        };
+        let n = FastItem { obj: text.as_ptr(), ptr: wide.data, len_tag: wide.len | tag << FAST_TAG_SHIFT }.head(cap, spaces)?;
+        let mut buf = TEXT_BUF.take();
+        buf.clear();
+        let done = wide.append_utf8(0, n, &mut buf).is_ok();
+        let text = Text::Own(buf);
+        done.then_some(text)
+    }
+
+    /// `one_row` for the text `obj`, of which only the beginning is converted if
+    /// that is enough.
+    fn one_row_of<'py>(&self, py: Python<'py>, obj: &Bound<'py, PyAny>, frame: RowFrame) -> PyResult<(Bound<'py, PyList>, Option<Bound<'py, PyList>>)> {
+        let row = |text: &str| {
+            let early = frame.budget.is_some_and(|cap| Self::early_worthy((cap, frame.trunc_left), text.len()));
+            self.one_row(py, text, RowFrame { early, ..frame })
+        };
+        if let Some(cap) = frame.budget.filter(|_| !frame.trunc_left) {
+            if let Some(text) = self.head_text(obj.as_borrowed(), cap, true) {
+                let res = row(&text);
+                if res.0.len() == frame.prefix.len() + cap + frame.suffix.len() {
+                    return Ok(res);
+                }
+            }
+        }
+        let text: Text = obj.extract()?;
+        Ok(row(&text))
+    }
+
+    /// Append the tokens of item `idx` to `s.out`: all, or the first or last
+    /// `trunc_cap.0` of them.
+    fn encode_item_cap(
+        &self,
+        it: FastItem,
+        idx: usize,
+        special: bool,
+        trunc_cap: Option<(usize, bool)>,
+        wide_buf: &mut Vec<u8>,
+        s: &mut Scratch,
+    ) -> Result<(), BadInput> {
+        if let (Some((cap, false)), Some(spaces)) = (trunc_cap, self.head_rule(special)) {
+            if let Some(n) = it.head(cap, spaces) {
+                let start = s.out.len();
+                let t = FastItem { len_tag: it.len_tag & !FAST_LEN_MASK | n, ..it }.as_str(idx, wide_buf)?;
+                if special {
+                    self.encode_special_prefix_into(t, cap, s);
+                } else {
+                    self.encode_ordinary_prefix_into(t, cap, s);
+                }
+                if s.out.len() - start >= cap {
+                    return Ok(());
+                }
+                s.out.truncate(start);
+            }
+        }
+        let t = it.as_str(idx, wide_buf)?;
+        if !t.is_empty() {
+            match (special, trunc_cap) {
+                (true, Some((cap, false))) => self.encode_special_prefix_into(t, cap, s),
+                (true, Some((cap, true))) => self.encode_special_suffix_into(t, cap, s),
+                (true, None) => self.encode_special_into(t, s),
+                (false, Some((cap, false))) => self.encode_ordinary_prefix_into(t, cap, s),
+                (false, Some((cap, true))) => self.encode_ordinary_suffix_into(t, cap, s),
+                (false, None) => self.encode_into(t, Merge::Auto, true, s),
+            }
+        }
+        Ok(())
+    }
+
+    /// About how many bytes of a document are read for its first `cap` tokens,
+    /// or its last ones if `left`.
+    fn read_limit((cap, left): (usize, bool)) -> usize {
+        let (each, more) = if left { (8, 512) } else { (6, 128) };
+        cap.saturating_mul(each).saturating_add(more)
+    }
+
+    /// `row(i, ids)` with the first or last `trunc_cap.0` tokens of each item,
+    /// on several threads.
+    fn encode_rows_cap(
+        &self,
+        items: &[FastItem],
+        num_threads: usize,
+        special: bool,
+        trunc_cap: (usize, bool),
+        row: impl Fn(usize, &[u32]) + Sync,
+    ) -> Result<(), BadInput> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let lim = Self::read_limit(trunc_cap);
+        let work: usize = items.iter().map(|it| it.work(lim)).sum();
+        let nt = Self::threads_for(num_threads);
+        let tasks = if nt == 1 || items.len() <= 1 || work < Self::PAR_MIN_WORK || !parallel_ok() {
+            vec![(0, items.len())]
+        } else {
+            Self::fast_item_tasks(items, work, lim, nt)
+        };
+        let (bad_wide, bad_doc) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
+        let next = AtomicUsize::new(0);
+        Self::on_threads(num_threads, nt, tasks.len(), || {
+            self.with_scratch(|s| {
+                let saved = std::mem::take(&mut s.out);
+                s.out = s.task_out.pop().unwrap_or_default();
+                let mut wide_buf = Vec::new();
+                while let Some(&(lo, hi)) = tasks.get(next.fetch_add(1, Relaxed)) {
+                    for (i, &it) in items.iter().enumerate().take(hi).skip(lo) {
+                        s.out.clear();
+                        match self.encode_item_cap(it, i, special, Some(trunc_cap), &mut wide_buf, s) {
+                            Ok(()) => row(i, &s.out),
+                            Err(BadInput::Wide(d)) => _ = bad_wide.fetch_min(d, Relaxed),
+                            Err(BadInput::Bytes(d)) => _ = bad_doc.fetch_min(d, Relaxed),
+                        }
+                    }
+                }
+                let buf = std::mem::replace(&mut s.out, saved);
+                s.keep_task_out(vec![buf]);
+            })
+        });
+        match (bad_wide.into_inner(), bad_doc.into_inner()) {
+            (usize::MAX, usize::MAX) => Ok(()),
+            (usize::MAX, d) => Err(BadInput::Bytes(d)),
+            (d, _) => Err(BadInput::Wide(d)),
+        }
+    }
+
     /// Universal zero-`PyText` / zero-`Vec<Vec<u32>>` flat batch encoder over
     /// `FastItem`s for ALL model families (Cjk/DeepSeek, SpFastMeta/Gemma/Mistral,
     /// Pipe/Falcon, NFC/Qwen3.6, and early-exit right/left truncation on any model).
@@ -8767,7 +11447,7 @@ impl Tokenizer {
     fn encode_fast_items_flat_cap(
         &self,
         items: &[FastItem],
-        total_bytes: usize,
+        work: usize,
         num_threads: usize,
         special: bool,
         trunc_cap: Option<(usize, bool)>,
@@ -8783,9 +11463,9 @@ impl Tokenizer {
             None => usize::MAX,
         };
         let eff_work: usize = if trunc_cap.is_some() {
-            items.iter().map(|it| it.len().min(lim)).sum()
+            items.iter().map(|it| it.work(lim)).sum()
         } else {
-            total_bytes
+            work
         };
         let nt = if num_threads == 0 {
             rayon::current_num_threads()
@@ -8811,34 +11491,10 @@ impl Tokenizer {
                 let mut ends = Vec::with_capacity(span.len());
                 let mut wide_buf = Vec::new();
                 for (off, &it) in span.iter().enumerate() {
-                    let idx = lo + off;
-                    let t = match it.as_str(idx, &mut wide_buf) {
-                        Ok(t) => t,
-                        Err(BadInput::Wide(d)) => {
-                            bad_wide.fetch_min(d, Relaxed);
-                            ends.push(s.out.len());
-                            continue;
-                        }
-                        Err(BadInput::Bytes(d)) => {
-                            bad_doc.fetch_min(d, Relaxed);
-                            ends.push(s.out.len());
-                            continue;
-                        }
-                    };
-                    if !t.is_empty() {
-                        if special {
-                            match trunc_cap {
-                                Some((cap, false)) => self.encode_special_prefix_into(t, cap, s),
-                                Some((cap, true)) => self.encode_special_suffix_into(t, cap, s),
-                                None => self.encode_special_into(t, s),
-                            }
-                        } else {
-                            match trunc_cap {
-                                Some((cap, false)) => self.encode_ordinary_prefix_into(t, cap, s),
-                                Some((cap, true)) => self.encode_ordinary_suffix_into(t, cap, s),
-                                None => self.encode_into(t, Merge::Auto, true, s),
-                            }
-                        }
+                    match self.encode_item_cap(it, lo + off, special, trunc_cap, &mut wide_buf, s) {
+                        Ok(()) => {}
+                        Err(BadInput::Wide(d)) => _ = bad_wide.fetch_min(d, Relaxed),
+                        Err(BadInput::Bytes(d)) => _ = bad_doc.fetch_min(d, Relaxed),
                     }
                     ends.push(s.out.len());
                 }
@@ -8858,23 +11514,25 @@ impl Tokenizer {
             })
         };
 
-        const FLAT_SERIAL_MAX: usize = 65_536;
-        let chunks = if nt == 1 || n <= 1 || !parallel_ok() || eff_work < FLAT_SERIAL_MAX {
+        let chunks = if nt == 1 || n <= 1 || !parallel_ok() || eff_work < Self::PAR_MIN_WORK {
             vec![encode_span(0, n)]
         } else {
             let tasks = Self::fast_item_tasks(items, eff_work, lim, nt);
             if tasks.len() <= 1 {
                 vec![encode_span(0, n)]
             } else {
-                let run = || tasks.par_iter().map(|&(lo, hi)| encode_span(lo, hi)).collect();
-                if num_threads == 0 {
-                    run()
-                } else {
-                    match fixed_pool(nt) {
-                        Some(pool) => pool.install(run),
-                        None => run(),
-                    }
-                }
+                let mut out: Vec<(Vec<u32>, Vec<usize>)> = Vec::with_capacity(tasks.len());
+                let to = Slots(out.as_mut_ptr());
+                let next = AtomicUsize::new(0);
+                Self::on_threads(num_threads, nt, tasks.len(), || loop {
+                    let k = next.fetch_add(1, Relaxed);
+                    let Some(&(lo, hi)) = tasks.get(k) else { break };
+                    // SAFETY: within the capacity; task `k` is ours
+                    unsafe { to.at(k).write(encode_span(lo, hi)) };
+                });
+                // SAFETY: all tasks are done
+                unsafe { out.set_len(tasks.len()) };
+                out
             }
         };
         let bw = bad_wide.load(Relaxed);
@@ -8893,7 +11551,7 @@ impl Tokenizer {
     fn count_fast_items(
         &self,
         items: &[FastItem],
-        total_bytes: usize,
+        work: usize,
         num_threads: usize,
         special: bool,
     ) -> Result<Vec<usize>, BadInput> {
@@ -8955,10 +11613,10 @@ impl Tokenizer {
             });
         };
 
-        if nt == 1 || n <= 1 || !parallel_ok() || total_bytes < 65_536 {
+        if nt == 1 || n <= 1 || !parallel_ok() || work < Self::PAR_MIN_WORK {
             count_span(0, &mut counts);
         } else {
-            let tasks = Self::fast_item_tasks(items, total_bytes, usize::MAX, nt);
+            let tasks = Self::fast_item_tasks(items, work, usize::MAX, nt);
             if tasks.len() <= 1 {
                 count_span(0, &mut counts);
             } else {
@@ -8996,6 +11654,186 @@ impl Tokenizer {
         Ok(counts)
     }
 
+    /// Is a text of `len` bytes so long that looking for its first `cap` tokens
+    /// (the last ones if `left`) alone pays off?
+    fn early_worthy((cap, left): (usize, bool), len: usize) -> bool {
+        len > if left { cap.saturating_mul(8).saturating_add(768) } else { cap.saturating_mul(6).saturating_add(128) }
+    }
+
+    /// The ids of `text` in `s.out`; with `cap` at least its first (`true`:
+    /// last) so many, if it has them.
+    fn encode_special_cap(&self, text: &str, cap: Option<(usize, bool)>, s: &mut Scratch) {
+        s.out.clear();
+        match cap {
+            _ if text.is_empty() => {}
+            None => self.encode_special_into(text, s),
+            Some((b, true)) => self.encode_special_suffix_into(text, b, s),
+            Some((b, false)) => self.encode_special_prefix_into(text, b, s),
+        }
+    }
+
+    /// The lists of [`RowFrame`] for one text.
+    fn one_row<'py>(&self, py: Python<'py>, text: &str, frame: RowFrame) -> (Bound<'py, PyList>, Option<Bound<'py, PyList>>) {
+        let RowFrame { prefix, suffix, budget, trunc_left, mask, early } = frame;
+        let cap = budget.filter(|_| early).map(|b| (b, trunc_left));
+        let work = cap.map_or(text.len(), |c| text.len().min(Self::read_limit(c)));
+        let encode = |s: &mut Scratch| self.encode_special_cap(text, cap, s);
+        let lists = |ids: &[u32]| {
+            let keep = budget.map_or(ids.len(), |b| b.min(ids.len()));
+            let ids = if trunc_left { &ids[ids.len() - keep..] } else { &ids[..keep] };
+            let n = prefix.len() + ids.len() + suffix.len();
+            let ints = self.ints(py);
+            // SAFETY: every slot of a new list is filled once, with an owned
+            // reference; the GIL is held
+            unsafe {
+                use pyo3::ffi;
+                #[cfg(not(any(PyPy, GraalPy)))]
+                if let Some(pool) = ints.pool {
+                    let row = Self::new_int_list(py, n, |mut to| {
+                        for part in [prefix, ids, suffix] {
+                            Self::fill_ids(pool, part, to);
+                            to = to.add(part.len());
+                        }
+                    });
+                    return (row, mask.then(|| Self::new_int_list(py, n, |to| pool.fill_same(1, to, n))));
+                }
+                let new = |list: *mut ffi::PyObject| -> Bound<'py, PyList> {
+                    assert!(!list.is_null(), "list alloc");
+                    untrack_int_list(list);
+                    Bound::from_owned_ptr(py, list).cast_into_unchecked()
+                };
+                let row = new(ffi::PyList_New(n as ffi::Py_ssize_t));
+                let mut at = 0;
+                for part in [prefix, ids, suffix] {
+                    Self::fill_pylist_prefetched(ints, part, row.as_ptr(), at);
+                    at += part.len();
+                }
+                let ones = mask.then(|| {
+                    let one = PyList::new(py, [1u32]).expect("list alloc");
+                    new(ffi::PySequence_Repeat(one.as_ptr(), n as ffi::Py_ssize_t))
+                });
+                (row, ones)
+            }
+        };
+        if work < Self::DETACH_MIN {
+            return self.with_scratch(|s| {
+                encode(s);
+                lists(&s.out)
+            });
+        }
+        let ids = py.detach(|| {
+            if cap.is_none() && self.split_one(work) {
+                if let Some((ids, _)) = self.encode_shared(text, true, true) {
+                    return ids;
+                }
+            }
+            self.with_scratch(|s| {
+                let need = work / 3 + 8;
+                if s.out.capacity() < need {
+                    s.out = Vec::with_capacity(need);
+                }
+                encode(s);
+                std::mem::take(&mut s.out)
+            })
+        });
+        let res = lists(&ids);
+        // the thread keeps the buffer for the next text
+        if ids.capacity() <= 1 << 20 {
+            let _ = SCRATCH.try_with(|cell| {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    if s.out.capacity() < ids.capacity() {
+                        s.out = ids;
+                    }
+                }
+            });
+        }
+        res
+    }
+
+    /// The ids of each text of a batch, special tokens included: some buffers
+    /// with the ends of their rows. Of long texts maybe only the first (`true`:
+    /// the last) `trunc_cap` tokens or somewhat more. `batch` is `texts` if they
+    /// are plain `str`s.
+    fn capped_chunks<'py>(
+        &self,
+        py: Python<'py>,
+        texts: &Bound<'py, PyAny>,
+        batch: Option<FastBatch<'py>>,
+        trunc_cap: Option<(usize, bool)>,
+        num_threads: usize,
+    ) -> PyResult<Vec<(Vec<u32>, Vec<usize>)>> {
+        let fast_chunks: Option<Vec<(Vec<u32>, Vec<usize>)>> =
+            if let Some(batch) = batch {
+                if !batch.has_bytes {
+                    let early_exit_worthy = trunc_cap.is_some_and(|c| Self::early_worthy(c, batch.max_len));
+                    let slice = &batch.items;
+                    let (total_len, work) = (batch.total_len, batch.work);
+                    if self.normalizer.is_ascii_identity()
+                        && self.items_pipe_ok()
+                        && self.whole_docs(&batch, num_threads, 8)
+                        && !early_exit_worthy
+                    {
+                        let res = self.maybe_detach(py, work, || {
+                            self.encode_fast_short_t::<u32, true>(slice, total_len, work, num_threads, true)
+                        });
+                        match res {
+                            Ok((data, counts)) => {
+                                drop(batch);
+                                Some(vec![(data, row_ends(counts))])
+                            }
+                            Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
+                        }
+                    } else {
+                        let detach_work = trunc_cap.map_or(work, |c| work.min(Self::read_limit(c).saturating_mul(4 * batch.items.len())));
+                        let res = self.maybe_detach(py, detach_work, || {
+                            self.encode_fast_items_flat_cap(slice, work, num_threads, true, trunc_cap)
+                        });
+                        match res {
+                            Ok(c) => {
+                                drop(batch);
+                                Some(c)
+                            }
+                            Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        Ok(if let Some(c) = fast_chunks {
+            c
+        } else {
+            const FLAT_SERIAL_MAX: usize = 131_072;
+            let texts: Vec<PyText> = texts.extract()?;
+            let wide = wide_texts(py, &texts, num_threads)?;
+            let views = text_views(&texts, &wide);
+            let total: usize = views.iter().map(|t| t.len()).sum();
+            let eff_work: usize = match trunc_cap {
+                Some((cap, left)) => {
+                    let lim = if left {
+                        cap.saturating_mul(8).saturating_add(512)
+                    } else {
+                        cap.saturating_mul(6).saturating_add(128)
+                    };
+                    views.iter().map(|t| t.len().min(lim)).sum()
+                }
+                None => total,
+            };
+            let nrows = views.len();
+            if num_threads == 1 || nrows <= 1 || !parallel_ok() || eff_work < FLAT_SERIAL_MAX {
+                let one = self.maybe_detach(py, eff_work, || {
+                    self.encode_special_serial_flat_cap(&views, total, trunc_cap)
+                });
+                vec![one]
+            } else {
+                py.detach(|| self.encode_special_par_chunks_cap(&views, num_threads, trunc_cap))
+            }
+        })
+    }
+
     /// Build Python `list[list[int]]` rows (and optionally all-1s `attention_mask`
     /// rows) from special-token-aware encoded texts in one Rust pass.
     #[allow(clippy::too_many_arguments)]
@@ -9016,53 +11854,48 @@ impl Tokenizer {
         // flat chunk engine on all other models (Cjk, SpFastMeta, Pipe, NFC) and
         // O(cap) early-exit truncation batches!
         let trunc_cap = budget.map(|cap| (cap, trunc_left));
+        // a single text needs none of this
+        if let Some(item) = only_str(texts_obj) {
+            // (up to 4 bytes per character)
+            if num_threads == 0 || item.len()? < SPLIT_MIN / 4 {
+                let (ids, ones) = self.one_row_of(py, &item, RowFrame { prefix, suffix, budget, trunc_left, mask: want_mask, early: false })?;
+                return Ok((PyList::new(py, [ids])?, ones.map(|m| PyList::new(py, [m])).transpose()?));
+            }
+        }
         type FlatChunks = Vec<(Vec<u32>, Vec<usize>)>;
         let fast_res: Option<(usize, FlatChunks)> =
             if let Some(batch) = try_extract_fast_batch(py, texts_obj) {
                 if !batch.has_bytes {
-                    let early_exit_worthy = trunc_cap.is_some_and(|(cap, left)| {
-                        let thresh = if left {
-                            cap.saturating_mul(8).saturating_add(768)
-                        } else {
-                            cap.saturating_mul(6).saturating_add(128)
-                        };
-                        batch.max_len > thresh
-                    });
+                    let early_exit_worthy = trunc_cap.is_some_and(|c| Self::early_worthy(c, batch.max_len));
+                    #[cfg(not(any(PyPy, GraalPy)))]
+                    if early_exit_worthy || (self.normalizer.is_ascii_identity() && self.items_pipe_ok() && self.whole_docs(&batch, num_threads, 1)) {
+                        let frame = RowFrame { prefix, suffix, budget, trunc_left, mask: want_mask, early: early_exit_worthy };
+                        if let Some(res) = self.encode_fast_short_lists::<true>(py, &batch, num_threads, frame) {
+                            return res.map_err(|b| bad_fast_to_pyerr(py, &batch, b));
+                        }
+                    }
                     let slice = &batch.items;
-                    let total_len = batch.total_len;
+                    let (total_len, work) = (batch.total_len, batch.work);
                     let nrows = slice.len();
                     if self.normalizer.is_ascii_identity()
                         && self.items_pipe_ok()
-                        && batch.max_len < SPLIT_MIN
+                        && self.whole_docs(&batch, num_threads, 8)
                         && !early_exit_worthy
                     {
-                        let res = self.maybe_detach(py, total_len, || {
-                            self.encode_fast_short_t::<u32, true>(slice, total_len, num_threads, true)
+                        let res = self.maybe_detach(py, work, || {
+                            self.encode_fast_short_t::<u32, true>(slice, total_len, work, num_threads, true)
                         });
                         match res {
                             Ok((data, counts)) => {
                                 drop(batch);
-                                let mut ends = Vec::with_capacity(counts.len());
-                                let mut acc = 0usize;
-                                for c in counts {
-                                    acc += c;
-                                    ends.push(acc);
-                                }
-                                Some((nrows, vec![(data, ends)]))
+                                Some((nrows, vec![(data, row_ends(counts))]))
                             }
                             Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
                         }
                     } else {
-                        let detach_work = trunc_cap.map_or(total_len, |(cap, left)| {
-                            let lim = if left {
-                                cap.saturating_mul(8).saturating_add(512)
-                            } else {
-                                cap.saturating_mul(6).saturating_add(128)
-                            };
-                            total_len.min(nrows.saturating_mul(lim))
-                        });
+                        let detach_work = trunc_cap.map_or(work, |c| work.min(Self::read_limit(c).saturating_mul(4 * batch.items.len())));
                         let res = self.maybe_detach(py, detach_work, || {
-                            self.encode_fast_items_flat_cap(slice, total_len, num_threads, true, trunc_cap)
+                            self.encode_fast_items_flat_cap(slice, work, num_threads, true, trunc_cap)
                         });
                         match res {
                             Ok(chunks) => {
@@ -9111,7 +11944,7 @@ impl Tokenizer {
             (nrows, chunks)
         };
 
-        let table = self.ints(py);
+        let ints = self.ints(py);
         // Build a 1-element template list `[1]` once when `want_mask` is set:
         // `PySequence_Repeat([1], n)` hits CPython's C `list_repeat` fast path,
         // which allocates via `PyMem_Malloc` (avoiding `PyList_New`'s redundant
@@ -9121,13 +11954,7 @@ impl Tokenizer {
             unsafe {
                 let l = pyo3::ffi::PyList_New(1);
                 assert!(!l.is_null(), "list alloc");
-                let one_ptr = if let Some(o) = table.get(1) {
-                    let p = o.as_ptr();
-                    pyo3::ffi::Py_INCREF(p);
-                    p
-                } else {
-                    pyo3::ffi::PyLong_FromLong(1)
-                };
+                let one_ptr = pyo3::ffi::PyLong_FromLong(1);
                 pyo3::ffi::PyList_SET_ITEM(l, 0, one_ptr);
                 l
             }
@@ -9157,17 +11984,19 @@ impl Tokenizer {
                     let n = prefix.len() + content.len() + suffix.len();
                     let inner = pyo3::ffi::PyList_New(n as pyo3::ffi::Py_ssize_t);
                     assert!(!inner.is_null(), "list alloc");
+                    untrack_int_list(inner);
                     if !prefix.is_empty() {
-                        Self::fill_pylist_prefetched(table, prefix, inner, 0);
+                        Self::fill_pylist_prefetched(ints, prefix, inner, 0);
                     }
-                    Self::fill_pylist_prefetched(table, content, inner, prefix.len());
+                    Self::fill_pylist_prefetched(ints, content, inner, prefix.len());
                     if !suffix.is_empty() {
-                        Self::fill_pylist_prefetched(table, suffix, inner, prefix.len() + content.len());
+                        Self::fill_pylist_prefetched(ints, suffix, inner, prefix.len() + content.len());
                     }
                     pyo3::ffi::PyList_SET_ITEM(outer, r as pyo3::ffi::Py_ssize_t, inner);
                     if !m_outer.is_null() {
                         let m_inner = pyo3::ffi::PySequence_Repeat(one_list, n as pyo3::ffi::Py_ssize_t);
                         assert!(!m_inner.is_null(), "list alloc");
+                        untrack_int_list(m_inner);
                         pyo3::ffi::PyList_SET_ITEM(m_outer, r as pyo3::ffi::Py_ssize_t, m_inner);
                     }
                     r += 1;
@@ -9206,19 +12035,19 @@ impl Tokenizer {
         num_threads: usize,
         separator: Option<&[u8]>,
         wrap: impl FnOnce(Vec<O>) -> TokenBuffer,
-    ) -> PyResult<(Bound<'py, TokenBuffer>, Vec<usize>)> {
+    ) -> PyResult<(TokenBuffer, Vec<usize>)> {
         if separator.is_none() && self.normalizer.is_ascii_identity() && self.items_pipe_ok() {
             if let Some(batch) = try_extract_fast_batch(py, texts) {
-                if batch.max_len < SPLIT_MIN {
+                if self.whole_docs(&batch, num_threads, 8) {
                     let slice = &batch.items;
-                    let total_len = batch.total_len;
-                    let res = py.detach(|| self.encode_fast_short_t::<O, false>(slice, total_len, num_threads, true));
+                    let (total_len, work) = (batch.total_len, batch.work);
+                    let res = py.detach(|| self.encode_fast_short_t::<O, false>(slice, total_len, work, num_threads, true));
                     let (d, c) = match res {
                         Ok(v) => v,
                         Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
                     };
                     drop(batch);
-                    return Ok((Bound::new(py, wrap(d))?, c));
+                    return Ok((wrap(d), c));
                 }
             }
         }
@@ -9231,7 +12060,7 @@ impl Tokenizer {
             Err(Ok(b)) => return Err(bad_input_to_pyerr(py, &texts, b)),
             Err(Err(e)) => return Err(e),
         };
-        Ok((Bound::new(py, wrap(d))?, c))
+        Ok((wrap(d), c))
     }
 
     /// Encode or count raw UTF-8 bytes (e.g. an mmap'd file) with optional
@@ -9283,6 +12112,16 @@ impl Tokenizer {
         if text.len() >= SPLIT_MIN && self.splittable() {
             return self.encode_direct(&[text], 0, false).1[0];
         }
+        #[cfg(target_arch = "x86_64")]
+        if text.len() >= WIDE_MIN_BYTES && self.items_pipe_ok() && self.normalizer.is_identity() && text.len() <= u32::MAX as usize && Self::wide_on() {
+            return self.with_scratch(|s| {
+                let mut count = [0usize];
+                let mut run = engine::WideRun::new(self, s);
+                run.add::<false>(text.as_bytes(), 0, text.len(), false, 0, s, &mut count);
+                run.finish::<false>(s, &mut count);
+                count[0]
+            });
+        }
         if text.len() >= 1024 && self.items_pipe_ok() && self.normalizer.is_identity() && text.len() <= u32::MAX as usize {
             let bytes = text.as_bytes();
             let n = bytes.len();
@@ -9313,6 +12152,16 @@ impl Tokenizer {
             self.encode_into(text, Merge::Auto, true, s);
             s.out.len()
         })
+    }
+
+    /// The number of tokens of a text that is the only one of a call.
+    fn count_alone(&self, text: &str, special: bool) -> usize {
+        if self.split_one(text.len()) {
+            if let Some((_, n)) = self.encode_shared(text, special, false) {
+                return n;
+            }
+        }
+        if special { self.count_special_one(text) } else { self.count_ordinary_one(text) }
     }
 
     #[inline]
@@ -9558,17 +12407,24 @@ impl Tokenizer {
         let sp_has_cross = sp_cross_prev != [0u64; 4];
         let sp_rep_id = fl.char_map.get(&('\u{2581}' as u32)).map(|&x| x as i32).unwrap_or(-1);
 
+        #[cfg(target_arch = "x86_64")]
+        let x16 = if byte_fast { map.x16_tables(&singleton_u32) } else { None };
         let mut tk = Tokenizer {
             kind,
             fast_pretok,
             singleton,
             singleton_u32,
+            #[cfg(target_arch = "x86_64")]
+            x16,
             singleton_eow: fl.singleton_eow,
             byte_fast,
             map,
             raw_merges: merges,
             stream: OnceLock::new(),
             char_fold: OnceLock::new(),
+            cut: OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            pair_cuts: OnceLock::new(),
             byte_arena,
             byte_span,
             c2b,
@@ -9596,6 +12452,7 @@ impl Tokenizer {
             special_lstrip: Vec::new(),
             special_rstrip: Vec::new(),
             special_max_len: 0,
+            special_cut: false,
             special_skip_mask,
             whisper_ts_begin: u32::MAX,
             whisper_sop_id: u32::MAX,
@@ -9606,8 +12463,11 @@ impl Tokenizer {
             learned: chunk_table::SharedTable::new(DEFAULT_CACHE_MIB),
             long_table: chunk_table::SharedLongTable::new(DEFAULT_CACHE_MIB / 4),
             spill: chunk_table::SpillMap::new((DEFAULT_CACHE_MIB << 20) / 4),
+            door: chunk_table::Doorkeeper::new(),
             int_table: OnceLock::new(),
             decode_table: OnceLock::new(),
+            wide_decode: OnceLock::new(),
+            wide_toks: Default::default(),
             auto_meta: AutoMeta {
                 added_tokens: added_meta,
                 post_processor_json,
@@ -9685,7 +12545,6 @@ impl Tokenizer {
 }
 
 type AutoMetaTuple = (Vec<(String, u32, bool, bool, bool)>, Option<String>, String, Vec<(String, u32)>);
-type FillRowItem<'a> = (usize, (&'a mut [std::mem::MaybeUninit<i64>], &'a mut [std::mem::MaybeUninit<i64>]));
 
 #[pymethods]
 impl Tokenizer {
@@ -10089,17 +12948,24 @@ impl Tokenizer {
         let sp_has_cross = sp_cross_prev != [0u64; 4];
         let sp_rep_id = char_map.get(&('\u{2581}' as u32)).map(|&x| x as i32).unwrap_or(-1);
 
+        #[cfg(target_arch = "x86_64")]
+        let x16 = if byte_fast { map.x16_tables(&singleton_u32) } else { None };
         let mut tk = Tokenizer {
             kind,
             fast_pretok,
             singleton,
             singleton_u32,
+            #[cfg(target_arch = "x86_64")]
+            x16,
             singleton_eow,
             byte_fast,
             map,
             raw_merges: merges,
             stream: OnceLock::new(),
             char_fold: OnceLock::new(),
+            cut: OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            pair_cuts: OnceLock::new(),
             byte_arena,
             byte_span,
             c2b,
@@ -10127,6 +12993,7 @@ impl Tokenizer {
             special_lstrip: Vec::new(),
             special_rstrip: Vec::new(),
             special_max_len: 0,
+            special_cut: false,
             special_skip_mask,
             whisper_ts_begin: u32::MAX,
             whisper_sop_id: u32::MAX,
@@ -10137,8 +13004,11 @@ impl Tokenizer {
             learned: chunk_table::SharedTable::new(DEFAULT_CACHE_MIB),
             long_table: chunk_table::SharedLongTable::new(DEFAULT_CACHE_MIB / 4),
             spill: chunk_table::SpillMap::new((DEFAULT_CACHE_MIB << 20) / 4),
+            door: chunk_table::Doorkeeper::new(),
             int_table: OnceLock::new(),
             decode_table: OnceLock::new(),
+            wide_decode: OnceLock::new(),
+            wide_toks: Default::default(),
             auto_meta: AutoMeta {
                 added_tokens: added_meta,
                 post_processor_json,
@@ -10324,7 +13194,8 @@ impl Tokenizer {
         Ok(tk)
     }
 
-    fn encode_ordinary<'py>(&self, py: Python<'py>, text: &str) -> Bound<'py, PyList> {
+    fn encode_ordinary<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyList> {
+        let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
             return self.with_scratch(|s| {
                 s.out.clear();
@@ -10332,11 +13203,13 @@ impl Tokenizer {
                 self.to_pylist(py, &s.out)
             });
         }
-        let ids = py.detach(|| self.encode_one(text, Merge::Auto));
+        let ids = py.detach(|| self.encode_alone(text, false));
         let list = self.to_pylist(py, &ids);
         // Recycle `ids` allocation back into thread-local scratch so repeated
         // single-prompt calls (4KB–128KB) avoid per-call Vec malloc/free.
-        if ids.capacity() <= (1 << 20) {
+        if text.len() >= SPLIT_MIN {
+            spare::keep(ids);
+        } else if ids.capacity() <= (1 << 20) {
             let _ = SCRATCH.try_with(|cell| {
                 if let Ok(mut s) = cell.try_borrow_mut() {
                     if ids.capacity() > s.out.capacity() {
@@ -10352,7 +13225,8 @@ impl Tokenizer {
     /// used by the AutoTokenizer wrapper for fragments after a special token under
     /// `prepend_scheme="first"`. Identical to `encode_ordinary` for non-metaspace
     /// models.
-    fn encode_ordinary_no_prefix<'py>(&self, py: Python<'py>, text: &str) -> Bound<'py, PyList> {
+    fn encode_ordinary_no_prefix<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyList> {
+        let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
             return self.with_scratch(|s| {
                 s.out.clear();
@@ -10382,6 +13256,10 @@ impl Tokenizer {
             )
         };
         self.special_max_len = contents.iter().map(|s| s.len()).max().unwrap_or(0);
+        self.special_cut = contents.iter().any(|t| {
+            let next = t.chars().skip(1);
+            t.chars().zip(next).any(|(a, b)| matches!(b, ' ' | '"' | ',' | ':' | '、' | '。' | '！' | '，' | '？') || (a.is_ascii_digit() && b.is_ascii_alphabetic()))
+        });
         self.special_ids = ids;
         self.special_lstrip = lstrip;
         self.special_rstrip = rstrip;
@@ -10402,16 +13280,34 @@ impl Tokenizer {
     /// the registered added tokens (leftmost-longest, honouring lstrip/rstrip), BPE
     /// each gap, splice the special ids — all in one Rust pass. Same ids as the
     /// Python fragment loop, but no per-fragment Python↔Rust crossing.
-    fn encode_special<'py>(&self, py: Python<'py>, text: &str) -> Bound<'py, PyList> {
+    fn encode_special<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyList> {
         if text.len() < Self::DETACH_MIN {
             return self.with_scratch(|s| {
                 s.out.clear();
-                self.encode_special_into(text, s);
+                self.encode_special_into(&text, s);
                 self.to_pylist(py, &s.out)
             });
         }
-        let ids = py.detach(|| self.encode_special_one(text));
-        self.to_pylist(py, &ids)
+        self.one_row(py, &text, RowFrame::default()).0
+    }
+
+    /// One row of `encode_special_post_masked`, for a text that is not in a
+    /// list: its ids between `prefix` and `suffix`, and as many ones.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (text, prefix, suffix, budget = None, trunc_left = false, want_mask = true))]
+    fn encode_special_row<'py>(
+        &self,
+        py: Python<'py>,
+        text: &Bound<'py, PyAny>,
+        prefix: &Bound<'py, PyList>,
+        suffix: &Bound<'py, PyList>,
+        budget: Option<usize>,
+        trunc_left: bool,
+        want_mask: bool,
+    ) -> PyResult<(Bound<'py, PyList>, Option<Bound<'py, PyList>>)> {
+        let ids = |list: &Bound<'py, PyList>| if list.is_empty() { Ok(Vec::new()) } else { list.extract::<Vec<u32>>() };
+        let (prefix, suffix) = (ids(prefix)?, ids(suffix)?);
+        self.one_row_of(py, text, RowFrame { prefix: &prefix, suffix: &suffix, budget, trunc_left, mask: want_mask, early: false })
     }
 
     /// Batch of `encode_special`, parallel over rayon (GIL released) — so the
@@ -10486,8 +13382,9 @@ impl Tokenizer {
     /// skipping the per-token `int` boxing that costs ~20% of `encode_ordinary`
     /// on long inputs. Wrap with `numpy.frombuffer(buf, dtype=numpy.uint32)`.
     /// The encode counterpart to `decode_array` (and matches C `encode_to_bytes`).
-    fn encode_to_bytes<'py>(&self, py: Python<'py>, text: &str) -> Bound<'py, PyBytes> {
-        let toks = py.detach(|| self.encode_one(text, Merge::Auto));
+    fn encode_to_bytes<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyBytes> {
+        let text: &str = &text;
+        let toks = py.detach(|| self.encode_alone(text, false));
         // SAFETY: reinterpret &[u32] as &[u8]; u32 has no padding/invalid bytes
         // and the slice is 4*len bytes, all initialized. Native-endian, matching
         // numpy.frombuffer on the same machine.
@@ -10510,20 +13407,22 @@ impl Tokenizer {
 
     /// Count tokens for one string without constructing a Python list or (on
     /// long splittable documents) allocating an output token buffer.
-    fn count_tokens(&self, py: Python<'_>, text: &str) -> usize {
+    fn count_tokens(&self, py: Python<'_>, text: Text<'_>) -> usize {
+        let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
             return self.count_ordinary_one(text);
         }
-        py.detach(|| self.count_ordinary_one(text))
+        py.detach(|| self.count_alone(text, false))
     }
 
     /// Count tokens for one string with registered added/special tokens (without
     /// post-processor BOS/EOS or Python list allocation).
-    fn count_special_tokens(&self, py: Python<'_>, text: &str) -> usize {
+    fn count_special_tokens(&self, py: Python<'_>, text: Text<'_>) -> usize {
+        let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
             return self.count_special_one(text);
         }
-        py.detach(|| self.count_special_one(text))
+        py.detach(|| self.count_alone(text, true))
     }
 
     /// Parallel token counts with registered added/special tokens (zero output
@@ -10538,18 +13437,18 @@ impl Tokenizer {
         if let Some(batch) = try_extract_fast_batch(py, texts) {
             if !batch.has_bytes {
                 let slice = &batch.items;
-                let total_len = batch.total_len;
-                if self.normalizer.is_ascii_identity() && self.items_pipe_ok() && batch.max_len < SPLIT_MIN {
-                    let res = self.maybe_detach(py, total_len, || {
-                        self.encode_fast_short_t::<u32, true>(slice, total_len, num_threads, false)
+                let (total_len, work) = (batch.total_len, batch.work);
+                if self.normalizer.is_ascii_identity() && self.items_pipe_ok() && self.whole_docs(&batch, num_threads, 1) {
+                    let res = self.maybe_detach(py, work, || {
+                        self.encode_fast_short_t::<u32, true>(slice, total_len, work, num_threads, false)
                     });
                     return match res {
                         Ok((_, counts)) => Ok(counts),
                         Err(b) => Err(bad_fast_to_pyerr(py, &batch, b)),
                     };
                 }
-                let res = self.maybe_detach(py, total_len, || {
-                    self.count_fast_items(slice, total_len, num_threads, true)
+                let res = self.maybe_detach(py, work, || {
+                    self.count_fast_items(slice, work, num_threads, true)
                 });
                 return match res {
                     Ok(counts) => Ok(counts),
@@ -10613,14 +13512,14 @@ impl Tokenizer {
                 }
             }
         };
-        let (data_ba, counts) = if narrow {
+        let (data, counts) = if narrow {
             let res = py.detach(|| -> Result<(Vec<u16>, Vec<usize>), FileEncodeErr> {
                 let fb = FileBytes::open(&path).map_err(FileEncodeErr::Io)?;
                 self.encode_raw_bytes_sep_t::<u16>(fb.as_slice(), num_threads, true, sep.as_deref())
                     .map_err(FileEncodeErr::Encode)
             });
             let (d, c) = res.map_err(file_err_to_pyerr)?;
-            (Bound::new(py, TokenBuffer::new_u16(d))?, c)
+            (TokenBuffer::new_u16(d), c)
         } else {
             let res = py.detach(|| -> Result<(Vec<u32>, Vec<usize>), FileEncodeErr> {
                 let fb = FileBytes::open(&path).map_err(FileEncodeErr::Io)?;
@@ -10628,23 +13527,9 @@ impl Tokenizer {
                     .map_err(FileEncodeErr::Encode)
             });
             let (d, c) = res.map_err(file_err_to_pyerr)?;
-            (Bound::new(py, TokenBuffer::new(d))?, c)
+            (TokenBuffer::new(d), c)
         };
-        let mut offsets = Vec::with_capacity(counts.len() + 1);
-        offsets.push(0i64);
-        let mut total = 0usize;
-        for &c in &counts {
-            total += c;
-            offsets.push(total as i64);
-        }
-        let np = np_mod()?;
-        let data_arr = np.call_method1("frombuffer", (data_ba, if narrow { "uint16" } else { "uint32" }))?;
-        let off_ba = Bound::new(py, TokenBuffer::new_i64(offsets))?;
-        let off_arr = np.call_method1("frombuffer", (off_ba, "int64"))?;
-        let out = PyDict::new(py);
-        out.set_item("data", data_arr)?;
-        out.set_item("offsets", off_arr)?;
-        Ok(out)
+        flat_dict(py, "encode_file_to_buffer", data, &counts)
     }
 
     /// Zero-copy mmap file token counting with zero output token buffer
@@ -10700,19 +13585,32 @@ impl Tokenizer {
         if max_tokens == 0 {
             return Ok(PyString::new(py, ""));
         }
-        let s_cow = text.to_cow()?;
-        let txt: &str = &s_cow;
+        if right && max_tokens < 2048 && self.normalizer.is_identity() {
+            let special = special && self.special_ac.is_some();
+            if let Some(head) = self.head_text(text.as_any().as_borrowed(), max_tokens + 1, special) {
+                let kept = self.with_scratch(|sc| {
+                    sc.out.clear();
+                    if special {
+                        self.encode_special_prefix_into(&head, max_tokens + 1, sc);
+                    } else {
+                        self.encode_ordinary_prefix_into(&head, max_tokens + 1, sc);
+                    }
+                    let ids = sc.out.get(..max_tokens).filter(|_| sc.out.len() > max_tokens)?;
+                    Some(self.decode_slice_to_pystr(py, ids, false, false, 0.02, 1500, &mut sc.utf8))
+                });
+                if let Some(kept) = kept {
+                    return Ok(kept);
+                }
+            }
+        }
+        let utf8: Text = text.as_any().as_borrowed().extract()?;
+        let txt: &str = &utf8;
         if txt.is_empty() {
             return Ok(text.clone());
         }
         // O(max_tokens) early-exit fast path for BOTH right and left truncation:
         // never scans or encodes the discarded portion of multi-MB documents!
-        let early_thresh = if right {
-            max_tokens.saturating_mul(6).saturating_add(128)
-        } else {
-            max_tokens.saturating_mul(8).saturating_add(768)
-        };
-        if txt.len() > early_thresh {
+        if Self::early_worthy((max_tokens, !right), txt.len()) {
             let need = max_tokens.saturating_add(1);
             let run_into = |sc: &mut Scratch| {
                 sc.out.clear();
@@ -10779,21 +13677,7 @@ impl Tokenizer {
                 self.decode_slice_to_pystr(py, sub, false, false, 0.02, 1500, &mut sc.utf8)
             }));
         }
-        let ids: Vec<u32> = py.detach(|| {
-            if !special && txt.len() >= SPLIT_MIN && self.splittable() {
-                self.encode_direct(&[txt], 0, true).0
-            } else {
-                self.with_scratch(|sc| {
-                    sc.out.clear();
-                    if special && self.special_ac.is_some() {
-                        self.encode_special_into(txt, sc);
-                    } else {
-                        self.encode_into(txt, Merge::Auto, true, sc);
-                    }
-                    sc.out.clone()
-                })
-            }
-        });
+        let ids: Vec<u32> = py.detach(|| self.encode_alone(txt, special));
         if ids.len() <= max_tokens {
             return Ok(text.clone());
         }
@@ -10826,8 +13710,8 @@ impl Tokenizer {
         if overlap >= max_tokens {
             return Err(PyValueError::new_err("overlap must be < max_tokens"));
         }
-        let s_cow = text.to_cow()?;
-        let txt: &str = &s_cow;
+        let utf8: Text = text.as_any().as_borrowed().extract()?;
+        let txt: &str = &utf8;
         if txt.is_empty() {
             return Ok(PyList::empty(py));
         }
@@ -10875,21 +13759,7 @@ impl Tokenizer {
                 }
             }));
         }
-        let ids: Vec<u32> = py.detach(|| {
-            if !special && txt.len() >= SPLIT_MIN && self.splittable() {
-                self.encode_direct(&[txt], 0, true).0
-            } else {
-                self.with_scratch(|sc| {
-                    sc.out.clear();
-                    if special && self.special_ac.is_some() {
-                        self.encode_special_into(txt, sc);
-                    } else {
-                        self.encode_into(txt, Merge::Auto, true, sc);
-                    }
-                    sc.out.clone()
-                })
-            }
-        });
+        let ids: Vec<u32> = py.detach(|| self.encode_alone(txt, special));
         let n = ids.len();
         if n <= max_tokens {
             return Ok(single_list());
@@ -10925,8 +13795,9 @@ impl Tokenizer {
     fn encode_with_offsets<'py>(
         &self,
         py: Python<'py>,
-        text: &str,
+        text: Text<'_>,
     ) -> PyResult<Bound<'py, PyTuple>> {
+        let text: &str = &text;
         if !self.is_byte_level || self.singleton_eow.is_some() {
             return Err(PyValueError::new_err(
                 "encode_with_offsets is only available for plain ByteLevel models \
@@ -10967,7 +13838,7 @@ impl Tokenizer {
                     self.build_offsets_pytuple(py, &s.out)
                 });
             }
-            let ids = py.detach(|| self.encode_one(text, Merge::Auto));
+            let ids = py.detach(|| self.encode_alone(text, false));
             return self.build_offsets_pytuple(py, &ids);
         }
         // Fallback for synthetic ByteLevel vocabs missing some byte singletons:
@@ -11035,8 +13906,9 @@ impl Tokenizer {
     fn encode_with_offsets_buffer<'py>(
         &self,
         py: Python<'py>,
-        text: &str,
+        text: Text<'_>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let text: &str = &text;
         if !self.is_byte_level || self.singleton_eow.is_some() {
             return Err(PyValueError::new_err(
                 "encode_with_offsets_buffer is only available for plain ByteLevel models \
@@ -11062,9 +13934,8 @@ impl Tokenizer {
                  offsets are undefined",
             ));
         }
-        let np = py.import("numpy").map_err(|_| {
-            PyValueError::new_err("encode_with_offsets_buffer requires numpy (pip install numpy)")
-        })?;
+        let who = "encode_with_offsets_buffer";
+        ndarray(py, who)?;
         let (ids, offs_flat): (Vec<u32>, Vec<i64>) = if self.byte_len_exact {
             let build = |ids: Vec<u32>| -> (Vec<u32>, Vec<i64>) {
                 let n = ids.len();
@@ -11140,7 +14011,7 @@ impl Tokenizer {
                 (ids, offs)
             };
             self.maybe_detach(py, text.len(), || {
-                let ids = self.encode_one(text, Merge::Auto);
+                let ids = self.encode_alone(text, false);
                 build(ids)
             })
         } else {
@@ -11199,15 +14070,9 @@ impl Tokenizer {
             })
         };
         let n = ids.len();
-        let id_buf = Py::new(py, TokenBuffer::new(ids))?;
-        let off_buf = Py::new(py, TokenBuffer::new_i64(offs_flat))?;
-        let id_arr = np.call_method1("frombuffer", (id_buf, "uint32"))?;
-        let off_arr = np
-            .call_method1("frombuffer", (off_buf, "int64"))?
-            .call_method1("reshape", ((n, 2usize),))?;
         let d = PyDict::new(py);
-        d.set_item("input_ids", id_arr)?;
-        d.set_item("offsets", off_arr)?;
+        d.set_item("input_ids", np_array(py, who, TokenBuffer::new(ids), &[n])?)?;
+        d.set_item("offsets", np_array(py, who, TokenBuffer::new_i64(offs_flat), &[n, 2])?)?;
         Ok(d)
     }
 
@@ -11218,28 +14083,40 @@ impl Tokenizer {
         texts: &Bound<'py, PyAny>,
         num_threads: usize,
     ) -> PyResult<Bound<'py, PyList>> {
+        if let Some(item) = only_str(texts) {
+            let text: Text = item.extract()?;
+            if num_threads == 0 || text.len() < SPLIT_MIN {
+                return PyList::new(py, [self.encode_ordinary(py, text)]);
+            }
+        }
         if let Some(batch) = try_extract_fast_batch(py, texts) {
-            if batch.max_len < SPLIT_MIN {
+            if self.whole_docs(&batch, num_threads, 1) {
                 let slice = &batch.items;
-                let total_len = batch.total_len;
+                let (total_len, work) = (batch.total_len, batch.work);
                 if self.normalizer.is_ascii_identity() && self.items_pipe_ok() {
-                    let res = py.detach(|| self.encode_fast_short_t::<u32, false>(slice, total_len, num_threads, true));
+                    #[cfg(not(any(PyPy, GraalPy)))]
+                    if let Some(res) = self.encode_fast_short_lists::<false>(py, &batch, num_threads, RowFrame::default()) {
+                        return res.map(|(l, _)| l).map_err(|b| bad_fast_to_pyerr(py, &batch, b));
+                    }
+                    let res = py.detach(|| self.encode_fast_short_t::<u32, false>(slice, total_len, work, num_threads, true));
                     let (data, counts) = match res {
                         Ok(v) => v,
                         Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
                     };
                     drop(batch);
-                    return Ok(self.data_to_pylists(py, &data, &counts));
+                    let lists = self.data_to_pylists(py, &data, &counts, num_threads);
+                    spare::keep(data);
+                    return Ok(lists);
                 }
-                let res = self.maybe_detach(py, total_len, || {
-                    self.encode_fast_items_flat_cap(slice, total_len, num_threads, false, None)
+                let res = self.maybe_detach(py, work, || {
+                    self.encode_fast_items_flat_cap(slice, work, num_threads, false, None)
                 });
                 let chunks = match res {
                     Ok(c) => c,
                     Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
                 };
                 drop(batch);
-                return Ok(self.chunks_to_pylists(py, &chunks));
+                return Ok(self.chunks_to_pylists(py, &chunks, num_threads));
             }
         }
         let texts: Vec<TextArg> = texts.extract()?;
@@ -11251,7 +14128,7 @@ impl Tokenizer {
             Err(Ok(b)) => return Err(bad_input_to_pyerr(py, &texts, b)),
             Err(Err(e)) => return Err(e),
         };
-        Ok(self.data_to_pylists(py, &data, &counts))
+        Ok(self.data_to_pylists(py, &data, &counts, num_threads))
     }
 
 
@@ -11260,18 +14137,18 @@ impl Tokenizer {
     fn count_tokens_batch(&self, py: Python<'_>, texts: &Bound<'_, PyAny>, num_threads: usize, separator: Option<Vec<u8>>) -> PyResult<Vec<usize>> {
         if separator.is_none() {
             if let Some(batch) = try_extract_fast_batch(py, texts) {
-                if batch.max_len < SPLIT_MIN {
+                if self.whole_docs(&batch, num_threads, 1) {
                     let slice = &batch.items;
-                    let total_len = batch.total_len;
+                    let (total_len, work) = (batch.total_len, batch.work);
                     if self.normalizer.is_ascii_identity() && self.items_pipe_ok() {
-                        let res = py.detach(|| self.encode_fast_short_t::<u32, false>(slice, total_len, num_threads, false));
+                        let res = py.detach(|| self.encode_fast_short_t::<u32, false>(slice, total_len, work, num_threads, false));
                         return match res {
                             Ok((_, counts)) => Ok(counts),
                             Err(b) => Err(bad_fast_to_pyerr(py, &batch, b)),
                         };
                     }
-                    let res = self.maybe_detach(py, total_len, || {
-                        self.count_fast_items(slice, total_len, num_threads, false)
+                    let res = self.maybe_detach(py, work, || {
+                        self.count_fast_items(slice, work, num_threads, false)
                     });
                     return match res {
                         Ok(counts) => Ok(counts),
@@ -11309,41 +14186,85 @@ impl Tokenizer {
         pad_id: u32,
         num_threads: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // One row of both matrices.
+        let put_row = |seq: &[u32], irow: &mut [std::mem::MaybeUninit<u32>], mrow: &mut [std::mem::MaybeUninit<u8>]| {
+            let (len, width) = (seq.len().min(irow.len()), irow.len());
+            // SAFETY: both rows have `width` elements
+            unsafe {
+                std::ptr::copy_nonoverlapping(seq.as_ptr(), irow.as_mut_ptr() as *mut u32, len);
+                std::ptr::write_bytes(mrow.as_mut_ptr() as *mut u8, 1u8, len);
+                std::ptr::write_bytes((mrow.as_mut_ptr() as *mut u8).add(len), 0u8, width - len);
+            }
+            for x in &mut irow[len..] {
+                x.write(pad_id);
+            }
+        };
+        // Zero-copy views over owned TokenBuffers (eliminates PyBytes + .copy() double-copy).
+        let to_dict = |ids: Vec<u32>, mask: Vec<u8>, rows: usize, width: usize| -> PyResult<Bound<'py, PyDict>> {
+            let matrix = |buf| np_array(py, "encode_batch", buf, &[rows, width]);
+            let out = PyDict::new(py);
+            out.set_item("input_ids", matrix(TokenBuffer::new(ids))?)?;
+            out.set_item("attention_mask", matrix(TokenBuffer::new_u8(mask))?)?;
+            Ok(out)
+        };
         let fast_chunks: Option<Vec<(Vec<u32>, Vec<usize>)>> =
             if let Some(batch) = try_extract_fast_batch(py, texts) {
                 if !batch.has_bytes {
                     let early_exit_worthy = max_length
                         .is_some_and(|ml| batch.max_len > ml.saturating_mul(6).saturating_add(128));
                     let slice = &batch.items;
-                    let total_len = batch.total_len;
+                    let (total_len, work) = (batch.total_len, batch.work);
+                    if let Some(width) = max_length.filter(|&ml| early_exit_worthy && ml > 0 && slice.len() > 1) {
+                        // the threads write the rows into the matrices as they
+                        // encode them
+                        let rows = slice.len();
+                        let res = py.detach(|| {
+                            let mut ids: Vec<u32> = spare::vec(rows * width).0;
+                            let mut mask: Vec<u8> = spare::vec(rows * width).0;
+                            let (to_ids, to_mask) = (Slots(ids.as_mut_ptr()), Slots(mask.as_mut_ptr()));
+                            self.encode_rows_cap(slice, num_threads, false, (width, false), |r, c| {
+                                // SAFETY: row `r` is inside the capacity, and
+                                // nobody else has it
+                                unsafe {
+                                    put_row(
+                                        c,
+                                        std::slice::from_raw_parts_mut(to_ids.at(r * width) as *mut std::mem::MaybeUninit<u32>, width),
+                                        std::slice::from_raw_parts_mut(to_mask.at(r * width) as *mut std::mem::MaybeUninit<u8>, width),
+                                    );
+                                }
+                            })?;
+                            // SAFETY: every row was written
+                            unsafe {
+                                ids.set_len(rows * width);
+                                mask.set_len(rows * width);
+                            }
+                            Ok((ids, mask))
+                        });
+                        return match res {
+                            Ok((ids, mask)) => to_dict(ids, mask, rows, width),
+                            Err(b) => Err(bad_fast_to_pyerr(py, &batch, b)),
+                        };
+                    }
                     if self.normalizer.is_ascii_identity()
                         && self.items_pipe_ok()
-                        && batch.max_len < SPLIT_MIN
+                        && self.whole_docs(&batch, num_threads, 8)
                         && !early_exit_worthy
                     {
-                        let res = self.maybe_detach(py, total_len, || {
-                            self.encode_fast_short_t::<u32, false>(slice, total_len, num_threads, true)
+                        let res = self.maybe_detach(py, work, || {
+                            self.encode_fast_short_t::<u32, false>(slice, total_len, work, num_threads, true)
                         });
                         match res {
                             Ok((data, counts)) => {
                                 drop(batch);
-                                let mut ends = Vec::with_capacity(counts.len());
-                                let mut acc = 0usize;
-                                for c in counts {
-                                    acc += c;
-                                    ends.push(acc);
-                                }
-                                Some(vec![(data, ends)])
+                                Some(vec![(data, row_ends(counts))])
                             }
                             Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
                         }
                     } else if max_length.is_some() || batch.max_len < SPLIT_MIN {
                         let trunc_cap = max_length.map(|ml| (ml, false));
-                        let detach_work = max_length.map_or(total_len, |ml| {
-                            total_len.min(slice.len().saturating_mul(ml.saturating_mul(6).saturating_add(128)))
-                        });
+                        let detach_work = max_length.map_or(work, |ml| work.min(Self::read_limit((ml, false)).saturating_mul(4 * slice.len())));
                         let res = self.maybe_detach(py, detach_work, || {
-                            self.encode_fast_items_flat_cap(slice, total_len, num_threads, false, trunc_cap)
+                            self.encode_fast_items_flat_cap(slice, work, num_threads, false, trunc_cap)
                         });
                         match res {
                             Ok(c) => {
@@ -11351,6 +14272,16 @@ impl Tokenizer {
                                 Some(c)
                             }
                             Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
+                        }
+                    } else if self.stream_wide_ok(None) {
+                        // long documents are cut into tasks
+                        drop(batch);
+                        let texts: Vec<TextArg> = texts.extract()?;
+                        let res = py.detach(|| self.encode_batch_sep_t::<u32>(&texts, &WideCopies::default(), true, num_threads, true, None));
+                        match res {
+                            Ok((data, counts)) => Some(vec![(data, row_ends(counts))]),
+                            Err(Ok(b)) => return Err(bad_input_to_pyerr(py, &texts, b)),
+                            Err(Err(e)) => return Err(e),
                         }
                     } else {
                         None
@@ -11390,48 +14321,16 @@ impl Tokenizer {
             vec![(flat, ends)]
         };
 
-        let row_slices: Vec<&[u32]> = {
-            let nrows: usize = chunks.iter().map(|(_, e)| e.len()).sum();
-            let mut v = Vec::with_capacity(nrows);
-            for (buf, ends) in &chunks {
-                let mut start = 0usize;
-                for &end in ends {
-                    v.push(&buf[start..end]);
-                    start = end;
-                }
-            }
-            v
-        };
+        let row_slices = chunk_rows(&chunks);
         let rows = row_slices.len();
         let width = max_length.unwrap_or_else(|| row_slices.iter().map(|s| s.len()).max().unwrap_or(0));
         let (ids_flat, mask_flat) = py.detach(|| {
             let total = rows * width;
-            let mut ids_flat: Vec<u32> = Vec::with_capacity(total);
-            let mut mask_flat: Vec<u8> = Vec::with_capacity(total);
+            let mut ids_flat: Vec<u32> = spare::vec(total).0;
+            let mut mask_flat: Vec<u8> = spare::vec(total).0;
             if width > 0 {
-                type FillRowU32<'a> = (
-                    usize,
-                    (&'a mut [std::mem::MaybeUninit<u32>], &'a mut [std::mem::MaybeUninit<u8>]),
-                );
-                let fill_row = |(r, (irow, mrow)): FillRowU32<'_>| {
-                    let seq = row_slices[r];
-                    let len = seq.len().min(width);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(seq.as_ptr(), irow.as_mut_ptr() as *mut u32, len);
-                        std::ptr::write_bytes(mrow.as_mut_ptr() as *mut u8, 1u8, len);
-                        for k in len..width {
-                            irow.get_unchecked_mut(k).write(pad_id);
-                        }
-                        std::ptr::write_bytes((mrow.as_mut_ptr() as *mut u8).add(len), 0u8, width - len);
-                    }
-                };
-                let iu = &mut ids_flat.spare_capacity_mut()[..total];
-                let mu = &mut mask_flat.spare_capacity_mut()[..total];
-                if parallel_ok() && rows > 1 && total >= 32_768 {
-                    iu.par_chunks_mut(width).zip(mu.par_chunks_mut(width)).enumerate().for_each(fill_row);
-                } else {
-                    iu.chunks_mut(width).zip(mu.chunks_mut(width)).enumerate().for_each(fill_row);
-                }
+                self.fill_rows(num_threads, rows, width, &mut ids_flat, &mut mask_flat, |r, i, m| put_row(row_slices[r], i, m));
+                // SAFETY: put_row wrote every element
                 unsafe {
                     ids_flat.set_len(total);
                     mask_flat.set_len(total);
@@ -11439,22 +14338,10 @@ impl Tokenizer {
             }
             (ids_flat, mask_flat)
         });
+        drop(row_slices);
+        chunks.into_iter().for_each(|(ids, _)| spare::keep(ids));
 
-        // Zero-copy views over owned TokenBuffers (eliminates PyBytes + .copy() double-copy).
-        let np = py.import("numpy").map_err(|_| {
-            PyValueError::new_err("encode_batch requires numpy (pip install numpy)")
-        })?;
-        let ids_arr = np
-            .call_method1("frombuffer", (Bound::new(py, TokenBuffer::new(ids_flat))?, "uint32"))?
-            .call_method1("reshape", ((rows, width),))?;
-        let mask_arr = np
-            .call_method1("frombuffer", (Bound::new(py, TokenBuffer::new_u8(mask_flat))?, "uint8"))?
-            .call_method1("reshape", ((rows, width),))?;
-
-        let out = PyDict::new(py);
-        out.set_item("input_ids", ids_arr)?;
-        out.set_item("attention_mask", mask_arr)?;
-        Ok(out)
+        to_dict(ids_flat, mask_flat, rows, width)
     }
 
     /// Bulk-corpus fast path: encode `texts` in parallel and return ALL token ids
@@ -11499,28 +14386,12 @@ impl Tokenizer {
                 }
             }
         };
-        let (data_ba, counts) = if narrow {
+        let (data, counts) = if narrow {
             self.encode_to_token_buffer::<u16>(py, texts, num_threads, separator.as_deref(), TokenBuffer::new_u16)?
         } else {
             self.encode_to_token_buffer::<u32>(py, texts, num_threads, separator.as_deref(), TokenBuffer::new)?
         };
-        let mut offsets = Vec::with_capacity(counts.len() + 1);
-        offsets.push(0i64);
-        let mut total = 0usize;
-        for &c in &counts {
-            total += c;
-            offsets.push(total as i64);
-        }
-        let np = np_mod()?;
-        // Both `data` and `offsets` are zero-copy writable views over owned TokenBuffers.
-        let data_arr = np.call_method1("frombuffer", (data_ba, if narrow { "uint16" } else { "uint32" }))?;
-        let off_ba = Bound::new(py, TokenBuffer::new_i64(offsets))?;
-        let off_arr = np.call_method1("frombuffer", (off_ba, "int64"))?;
-
-        let out = PyDict::new(py);
-        out.set_item("data", data_arr)?;
-        out.set_item("offsets", off_arr)?;
-        Ok(out)
+        flat_dict(py, "encode_ordinary_to_buffer", data, &counts)
     }
 
     /// All-Rust padded batch for AutoTokenizer.__call__(return_tensors=...): special
@@ -11553,112 +14424,117 @@ impl Tokenizer {
         } else {
             None
         };
+        // One row of both matrices from its content (cut to `width`).
+        let put_row = |c: &[u32], irow: &mut [std::mem::MaybeUninit<i64>], mrow: &mut [std::mem::MaybeUninit<i64>]| {
+            let width = irow.len();
+            // clamp content so prefix+content+suffix never overruns the row.
+            let cl = trunc_cap.map_or(c.len(), |(cap, _)| c.len().min(cap)).min(width.saturating_sub(n_special));
+            let cslice: &[u32] = if trunc_left && cl < c.len() { &c[c.len() - cl..] } else { &c[..cl] };
+            let used = (n_special + cl).min(width);
+            let off = if pad_left { width - used } else { 0 };
+            // Contiguous per-array fills so LLVM auto-vectorizes pad/mask/u32->i64.
+            for x in &mut irow[..off] { x.write(pad_id); }
+            for x in &mut mrow[..off] { x.write(0); }
+            let mut w = off;
+            let plen = prefix.len().min(width - w);
+            for (dst, &v) in irow[w..w + plen].iter_mut().zip(&prefix[..plen]) {
+                dst.write(v);
+            }
+            w += plen;
+            let clen = cslice.len().min(width - w);
+            for (dst, &v) in irow[w..w + clen].iter_mut().zip(&cslice[..clen]) {
+                dst.write(v as i64);
+            }
+            w += clen;
+            let slen = suffix.len().min(width - w);
+            for (dst, &v) in irow[w..w + slen].iter_mut().zip(&suffix[..slen]) {
+                dst.write(v);
+            }
+            w += slen;
+            for x in &mut mrow[off..w] { x.write(1); }
+            for x in &mut irow[w..width] { x.write(pad_id); }
+            for x in &mut mrow[w..width] { x.write(0); }
+        };
+        // zero-copy: numpy views the Rust-filled buffers (kept alive via .base)
+        let to_dict = |ids: Vec<i64>, mask: Vec<i64>, rows: usize, width: usize| -> PyResult<Bound<'py, PyDict>> {
+            let out = PyDict::new(py);
+            let matrix = |m| np_array(py, "return_tensors", TokenBuffer::new_i64(m), &[rows, width]);
+            out.set_item("input_ids", matrix(ids)?)?;
+            out.set_item("attention_mask", matrix(mask)?)?;
+            Ok(out)
+        };
+        // One short text needs nothing of what follows.
+        if let Some(item) = only_str(texts) {
+            let text: Text = item.extract()?;
+            let cap = trunc_cap.filter(|&c| Self::early_worthy(c, text.len()));
+            if cap.map_or(text.len(), |c| text.len().min(Self::read_limit(c))) < Self::DETACH_MIN {
+                let (ids, mask, width) = self.with_scratch(|s| {
+                    self.encode_special_cap(&text, cap, s);
+                    let kept = trunc_cap.map_or(s.out.len(), |(c, _)| c.min(s.out.len()));
+                    let width = if pad_to_max { max_length.unwrap_or(0) } else { n_special + kept };
+                    let (mut ids, mut mask) = (Vec::with_capacity(width), Vec::with_capacity(width));
+                    put_row(&s.out, &mut ids.spare_capacity_mut()[..width], &mut mask.spare_capacity_mut()[..width]);
+                    // SAFETY: `put_row` wrote the whole row
+                    unsafe {
+                        ids.set_len(width);
+                        mask.set_len(width);
+                    }
+                    (ids, mask, width)
+                });
+                return to_dict(ids, mask, 1, width);
+            }
+        }
         // Universal FastBatch path: extract list/tuple of str ONCE (zero PyIter_Next,
         // zero Vec<PyText>, zero double-extract on truncation batches).
-        let fast_chunks: Option<Vec<(Vec<u32>, Vec<usize>)>> =
-            if let Some(batch) = try_extract_fast_batch(py, texts) {
-                if !batch.has_bytes {
-                    let early_exit_worthy = trunc_cap.is_some_and(|(cap, left)| {
-                        let thresh = if left {
-                            cap.saturating_mul(8).saturating_add(768)
-                        } else {
-                            cap.saturating_mul(6).saturating_add(128)
-                        };
-                        batch.max_len > thresh
-                    });
-                    let slice = &batch.items;
-                    let total_len = batch.total_len;
-                    if self.normalizer.is_ascii_identity()
-                        && self.items_pipe_ok()
-                        && batch.max_len < SPLIT_MIN
-                        && !early_exit_worthy
-                    {
-                        let res = self.maybe_detach(py, total_len, || {
-                            self.encode_fast_short_t::<u32, true>(slice, total_len, num_threads, true)
-                        });
-                        match res {
-                            Ok((data, counts)) => {
-                                drop(batch);
-                                let mut ends = Vec::with_capacity(counts.len());
-                                let mut acc = 0usize;
-                                for c in counts {
-                                    acc += c;
-                                    ends.push(acc);
-                                }
-                                Some(vec![(data, ends)])
+        let batch = try_extract_fast_batch(py, texts);
+        if let Some(batch) = batch.as_ref().filter(|b| !b.has_bytes) {
+            let early_exit_worthy = trunc_cap.is_some_and(|c| Self::early_worthy(c, batch.max_len));
+            let slice = &batch.items;
+            if let Some(cap) = trunc_cap.filter(|&(cap, _)| early_exit_worthy && cap > 0 && slice.len() > 1) {
+                // Some document is so long that it will very likely fill
+                // its row: with the width known, the threads write the
+                // rows into the matrices as they encode them.
+                let (rows, width) = (slice.len(), n_special + cap.0);
+                let res = py.detach(|| {
+                    let mut ids: Vec<i64> = spare::vec(rows * width).0;
+                    let mut mask: Vec<i64> = spare::vec(rows * width).0;
+                    let longest = std::sync::atomic::AtomicUsize::new(0);
+                    let (to_ids, to_mask) = (Slots(ids.as_mut_ptr()), Slots(mask.as_mut_ptr()));
+                    self.encode_rows_cap(slice, num_threads, true, cap, |r, c| {
+                        // SAFETY: row `r` is inside the capacity, and
+                        // nobody else has it
+                        let row = |m: &Slots<i64>| unsafe { std::slice::from_raw_parts_mut(m.at(r * width) as *mut std::mem::MaybeUninit<i64>, width) };
+                        put_row(c, row(&to_ids), row(&to_mask));
+                        longest.fetch_max(c.len(), std::sync::atomic::Ordering::Relaxed);
+                    })?;
+                    // no row is full after all: move them together
+                    let used = if pad_to_max { width } else { n_special + longest.into_inner() };
+                    if used < width {
+                        let from = if pad_left { width - used } else { 0 };
+                        for m in [&to_ids, &to_mask] {
+                            for r in 0..rows {
+                                // SAFETY: inside the matrix; a row never
+                                // moves past the start of the next one
+                                unsafe { std::ptr::copy(m.at(r * width + from), m.at(r * used), used) };
                             }
-                            Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
-                        }
-                    } else {
-                        let detach_work = trunc_cap.map_or(total_len, |(cap, left)| {
-                            let lim = if left {
-                                cap.saturating_mul(8).saturating_add(512)
-                            } else {
-                                cap.saturating_mul(6).saturating_add(128)
-                            };
-                            total_len.min(slice.len().saturating_mul(lim))
-                        });
-                        let res = self.maybe_detach(py, detach_work, || {
-                            self.encode_fast_items_flat_cap(slice, total_len, num_threads, true, trunc_cap)
-                        });
-                        match res {
-                            Ok(c) => {
-                                drop(batch);
-                                Some(c)
-                            }
-                            Err(b) => return Err(bad_fast_to_pyerr(py, &batch, b)),
                         }
                     }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        let chunks: Vec<(Vec<u32>, Vec<usize>)> = if let Some(c) = fast_chunks {
-            c
-        } else {
-            const FLAT_SERIAL_MAX: usize = 131_072;
-            let texts: Vec<PyText> = texts.extract()?;
-            let wide = wide_texts(py, &texts, num_threads)?;
-            let views = text_views(&texts, &wide);
-            let total: usize = views.iter().map(|t| t.len()).sum();
-            let eff_work: usize = match trunc_cap {
-                Some((cap, left)) => {
-                    let lim = if left {
-                        cap.saturating_mul(8).saturating_add(512)
-                    } else {
-                        cap.saturating_mul(6).saturating_add(128)
-                    };
-                    views.iter().map(|t| t.len().min(lim)).sum()
-                }
-                None => total,
-            };
-            let nrows = views.len();
-            if num_threads == 1 || nrows <= 1 || !parallel_ok() || eff_work < FLAT_SERIAL_MAX {
-                let one = self.maybe_detach(py, eff_work, || {
-                    self.encode_special_serial_flat_cap(&views, total, trunc_cap)
+                    // SAFETY: every row was written
+                    unsafe {
+                        ids.set_len(rows * used);
+                        mask.set_len(rows * used);
+                    }
+                    Ok((ids, mask, used))
                 });
-                vec![one]
-            } else {
-                py.detach(|| self.encode_special_par_chunks_cap(&views, num_threads, trunc_cap))
+                return match res {
+                    Ok((ids, mask, width)) => to_dict(ids, mask, rows, width),
+                    Err(b) => Err(bad_fast_to_pyerr(py, batch, b)),
+                };
             }
-        };
+        }
+        let chunks = self.capped_chunks(py, texts, batch, trunc_cap, num_threads)?;
 
-        // Build borrowed per-row slices across the flat chunk buffers (zero per-row Vec allocs).
-        let row_slices: Vec<&[u32]> = {
-            let nrows: usize = chunks.iter().map(|(_, e)| e.len()).sum();
-            let mut v = Vec::with_capacity(nrows);
-            for (buf, ends) in &chunks {
-                let mut start = 0usize;
-                for &end in ends {
-                    v.push(&buf[start..end]);
-                    start = end;
-                }
-            }
-            v
-        };
+        let row_slices = chunk_rows(&chunks);
         let rows = row_slices.len();
         // content length per row after truncation (reserving the specials).
         let trunc_cap = if truncation {
@@ -11677,47 +14553,11 @@ impl Tokenizer {
         // writing every element exactly once (no up-front zero fill).
         let (ids, mask) = py.detach(|| {
             let total = rows * width;
-            let mut ids: Vec<i64> = Vec::with_capacity(total);
-            let mut mask: Vec<i64> = Vec::with_capacity(total);
+            let mut ids: Vec<i64> = spare::vec(total).0;
+            let mut mask: Vec<i64> = spare::vec(total).0;
             if width > 0 {
-                let fill_row = |(r, (irow, mrow)): FillRowItem<'_>| {
-                    let c = row_slices[r];
-                    // clamp content so prefix+content+suffix never overruns the row.
-                    let cl = content_len(c).min(width.saturating_sub(n_special));
-                    let cslice: &[u32] = if trunc_left && cl < c.len() { &c[c.len() - cl..] } else { &c[..cl] };
-                    let used = (n_special + cl).min(width);
-                    let off = if pad_left { width - used } else { 0 };
-                    // Contiguous per-array fills so LLVM auto-vectorizes pad/mask/u32->i64.
-                    for x in &mut irow[..off] { x.write(pad_id); }
-                    for x in &mut mrow[..off] { x.write(0); }
-                    let mut w = off;
-                    let plen = prefix.len().min(width - w);
-                    for (dst, &v) in irow[w..w + plen].iter_mut().zip(&prefix[..plen]) {
-                        dst.write(v);
-                    }
-                    w += plen;
-                    let clen = cslice.len().min(width - w);
-                    for (dst, &v) in irow[w..w + clen].iter_mut().zip(&cslice[..clen]) {
-                        dst.write(v as i64);
-                    }
-                    w += clen;
-                    let slen = suffix.len().min(width - w);
-                    for (dst, &v) in irow[w..w + slen].iter_mut().zip(&suffix[..slen]) {
-                        dst.write(v);
-                    }
-                    w += slen;
-                    for x in &mut mrow[off..w] { x.write(1); }
-                    for x in &mut irow[w..width] { x.write(pad_id); }
-                    for x in &mut mrow[w..width] { x.write(0); }
-                };
-                let iu = &mut ids.spare_capacity_mut()[..total];
-                let mu = &mut mask.spare_capacity_mut()[..total];
-                if parallel_ok() && rows > 1 && total >= 32_768 {
-                    iu.par_chunks_mut(width).zip(mu.par_chunks_mut(width)).enumerate().for_each(fill_row);
-                } else {
-                    iu.chunks_mut(width).zip(mu.chunks_mut(width)).enumerate().for_each(fill_row);
-                }
-                // SAFETY: fill_row wrote all `width` elements of every row.
+                self.fill_rows(num_threads, rows, width, &mut ids, &mut mask, |r, i, m| put_row(row_slices[r], i, m));
+                // SAFETY: put_row wrote all `width` elements of every row.
                 unsafe {
                     ids.set_len(total);
                     mask.set_len(total);
@@ -11725,20 +14565,127 @@ impl Tokenizer {
             }
             (ids, mask)
         });
+        drop(row_slices);
+        chunks.into_iter().for_each(|(ids, _)| spare::keep(ids));
 
-        let np = py.import("numpy").map_err(|_| {
-            PyValueError::new_err("return_tensors requires numpy (pip install numpy)")
-        })?;
-        // zero-copy: numpy views the Rust-filled buffers (kept alive via .base)
-        let to_np = |buf: Vec<i64>| -> PyResult<Bound<'py, PyAny>> {
-            let b = Bound::new(py, TokenBuffer::new_i64(buf))?;
-            np.call_method1("frombuffer", (b, "int64"))?
-                .call_method1("reshape", ((rows, width),))
+        to_dict(ids, mask, rows, width)
+    }
+
+    /// Rows of one or two texts each, as a post-processor makes them: the ids
+    /// `parts[0]`, the first text, `parts[1]`, the second one, `parts[2]`; `kinds`
+    /// are the type ids of all of them in this order, one for each text. With
+    /// `budget` the two texts keep so many tokens together: the longer one loses
+    /// tokens first, at its start if `trunc_left`. `pad` is `(id, width, left)`:
+    /// fill rows up to `width`, or if that is 0 to the longest one. Returns
+    /// ids, attention mask and type ids (the latter two if wanted) as lists, or
+    /// as int64 arrays with `matrix`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (firsts, seconds, parts, kinds, budget = None, trunc_left = false, pad = None, want_mask = true, want_kinds = false, matrix = false, num_threads = 0))]
+    fn encode_special_rows<'py>(
+        &self,
+        py: Python<'py>,
+        firsts: &Bound<'py, PyAny>,
+        seconds: Option<&Bound<'py, PyAny>>,
+        parts: (Vec<u32>, Vec<u32>, Vec<u32>),
+        kinds: Vec<u32>,
+        budget: Option<usize>,
+        trunc_left: bool,
+        pad: Option<(u32, usize, bool)>,
+        want_mask: bool,
+        want_kinds: bool,
+        matrix: bool,
+        num_threads: usize,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>)> {
+        // of either text no more than all the budget can stay
+        let cap = budget.map(|b| (b, trunc_left));
+        let content = |t| self.capped_chunks(py, t, try_extract_fast_batch(py, t), cap, num_threads);
+        let (a, b) = (content(firsts)?, seconds.map(content).transpose()?);
+        let first = chunk_rows(&a);
+        let second = b.as_ref().map_or(vec![&[][..]; first.len()], |b| chunk_rows(b));
+        if first.len() != second.len() || kinds.len() != parts.0.len() + parts.1.len() + parts.2.len() + 2 {
+            return Err(PyValueError::new_err("as many first as second texts, and a type id for every part"));
+        }
+        let mut rows = PairRows { first, second, parts: [&parts.0, &parts.1, &parts.2], kinds: &kinds, pad: (0, 0, false) };
+        if let Some(most) = budget {
+            let keep = |t: &[u32], n: usize| if trunc_left { t.len() - n..t.len() } else { 0..n };
+            for (a, b) in rows.first.iter_mut().zip(&mut rows.second) {
+                let (x, y) = (a.len(), b.len());
+                if x + y > most {
+                    // as if the longer one lost a token at a time (the first if both are as long)
+                    *a = &a[keep(a, x.min(most.saturating_sub(y).max(most / 2)))];
+                    *b = &b[keep(b, y.min(most.saturating_sub(x).max(most - most / 2)))];
+                }
+            }
+        }
+        let n = rows.first.len();
+        if let Some((id, width, left)) = pad {
+            let longest = || (0..n).map(|r| rows.len(r)).max().unwrap_or(0);
+            rows.pad = (if width == 0 { longest() } else { width }, id, left);
+        }
+        let lens: Vec<usize> = (0..n).map(|r| rows.len(r).max(rows.pad.0)).collect();
+        if matrix {
+            let width = lens.first().copied().unwrap_or(0);
+            if lens.iter().any(|&l| l != width) {
+                return Err(PyValueError::new_err("rows of different lengths make no array: use padding and truncation"));
+            }
+            let (ids, mask, kinds) = py.detach(|| (rows.ids::<i64>(), want_mask.then(|| rows.mask::<i64>()), want_kinds.then(|| rows.type_ids::<i64>())));
+            let array = |m| np_array(py, "return_tensors", TokenBuffer::new_i64(m), &[n, width]);
+            return Ok((array(ids)?, mask.map(array).transpose()?, kinds.map(array).transpose()?));
+        }
+        let lists = |m: Vec<u32>| {
+            let l = self.data_to_pylists(py, &m, &lens, num_threads).into_any();
+            spare::keep(m);
+            l
         };
-        let out = PyDict::new(py);
-        out.set_item("input_ids", to_np(ids)?)?;
-        out.set_item("attention_mask", to_np(mask)?)?;
-        Ok(out)
+        Ok((lists(rows.ids()), want_mask.then(|| lists(rows.mask())), want_kinds.then(|| lists(rows.type_ids()))))
+    }
+
+    /// `[table[i] for i in ids]` for a list of plain ints; `None` if `ids` is
+    /// something else or an id is not in the table.
+    #[staticmethod]
+    #[pyo3(name = "_take")]
+    fn take<'py>(py: Python<'py>, table: &Bound<'py, PyList>, ids: &Bound<'py, PyList>) -> Option<Bound<'py, PyList>> {
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+        // SAFETY: the GIL is held, and no Python code runs between the checks of
+        // the ids (code of their classes may run before) and the end; each slot
+        // of the new list gets one owned reference
+        unsafe {
+            use pyo3::ffi;
+            let n = ids.len();
+            let list = Bound::from_owned_ptr_or_opt(py, ffi::PyList_New(n as ffi::Py_ssize_t))?;
+            // (which may have collected garbage)
+            if ids.len() != n {
+                return None;
+            }
+            Self::with_buffers(|s| {
+                s.out.clear();
+                s.out.reserve(n);
+                if !extract_pylist_u32_into(ids.as_ptr(), n, s.out.as_mut_ptr(), pylong_inline_ok(py)) {
+                    ffi::PyErr_Clear();
+                    return None;
+                }
+                s.out.set_len(n);
+                if s.out.iter().any(|&t| t as usize >= table.len()) {
+                    return None;
+                }
+                let item = |k: usize| ffi::PyList_GET_ITEM(table.as_ptr(), s.out[k] as ffi::Py_ssize_t);
+                for k in 0..n {
+                    if k + 8 < n {
+                        chunk_table::prefetch_write(item(k + 8) as *const u8);
+                    }
+                    let o = item(k);
+                    ffi::Py_INCREF(o);
+                    ffi::PyList_SET_ITEM(list.as_ptr(), k as ffi::Py_ssize_t, o);
+                }
+                Some(list.cast_into_unchecked())
+            })
+        }
+        #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
+        {
+            let ids: Vec<usize> = ids.extract().ok()?;
+            let items: Option<Vec<_>> = ids.into_iter().map(|i| table.get_item(i).ok()).collect();
+            PyList::new(py, items?).ok()
+        }
     }
 
     /// Decode many token sequences, in parallel for large batches or in a single
@@ -11761,6 +14708,20 @@ impl Tokenizer {
         //    zero Python int boxing!
         // 2. Plain list[list[int]]: direct inline PyLong digit reads + prefetch.
         // 3. Fallback: generic PyO3 Vec<Vec<u32>> extraction.
+        const PAR_DECODE_MIN_TOKS: usize = 1 << 14;
+        let sequences = &tuple_as_list(sequences);
+        if let Ok(rows) = sequences.cast_exact::<PyList>() {
+            // Only a look: to count references would write to every row, and the
+            // threads that read the rows next would have to fetch them from here.
+            // SAFETY: the index is in range; no Python code runs
+            let is_tuple = |r: usize| unsafe {
+                pyo3::ffi::PyTuple_CheckExact(pyo3::ffi::PyList_GET_ITEM(rows.as_ptr(), r as pyo3::ffi::Py_ssize_t)) != 0
+            };
+            if (0..rows.len()).any(is_tuple) {
+                let rows = PyList::new(py, rows.iter().map(|r| tuple_as_list(&r)))?;
+                return self.decode_batch(py, &rows, num_threads, skip_special_tokens, decode_with_timestamps, time_precision, segment_size);
+            }
+        }
         let inline_long = pylong_inline_ok(py);
         let (flat_ids, row_ends): (Vec<u32>, Vec<usize>) = unsafe {
             let ptr = sequences.as_ptr();
@@ -11776,24 +14737,56 @@ impl Tokenizer {
                     }
                     total_est += pyo3::ffi::PyList_GET_SIZE(row) as usize;
                 }
+                #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+                if all_lists && inline_long && !(decode_with_timestamps && self.whisper_ts_begin != u32::MAX) && self.wide_ok() {
+                    // (short strings are made by the calling thread in any case, which
+                    // is most of the work: not worth waking others for a few)
+                    let few = if total_est < 32 * nrows { 2 * PAR_DECODE_MIN_TOKS } else { PAR_DECODE_MIN_TOKS };
+                    let nt = if total_est < few || nrows <= 1 { 1 } else { num_threads };
+                    if let Some(out) = self.decode_lists(py, ptr, nrows, nt, skip_special_tokens) {
+                        return Ok(out);
+                    }
+                }
                 if all_lists {
                     let mut flat: Vec<u32> = Vec::with_capacity(total_est);
-                    let mut ends: Vec<usize> = Vec::with_capacity(nrows);
-                    let mut ok = true;
-                    let mut off = 0usize;
+                    let ends = row_ends((0..nrows).map(|r| pyo3::ffi::PyList_GET_SIZE(pyo3::ffi::PyList_GET_ITEM(ptr, r as pyo3::ffi::Py_ssize_t)) as usize).collect());
                     let dst = flat.as_mut_ptr();
-                    for r in 0..nrows {
-                        let row = pyo3::ffi::PyList_GET_ITEM(ptr, r as pyo3::ffi::Py_ssize_t);
-                        let n = pyo3::ffi::PyList_GET_SIZE(row) as usize;
-                        if !extract_pylist_u32_into(row, n, dst.add(off), inline_long) {
-                            ok = false;
-                            break;
+                    let start = |r: usize| if r == 0 { 0 } else { ends[r - 1] };
+                    // The items of a row may be objects whose class has code that
+                    // changes the lists: is this still the row that was counted?
+                    let read = |r: usize| {
+                        if pyo3::ffi::PyList_GET_SIZE(ptr) as usize != nrows {
+                            return false;
                         }
-                        off += n;
-                        ends.push(off);
+                        let row = Bound::from_borrowed_ptr(py, pyo3::ffi::PyList_GET_ITEM(ptr, r as pyo3::ffi::Py_ssize_t));
+                        let (row, n) = (row.as_ptr(), ends[r] - start(r));
+                        pyo3::ffi::PyList_Check(row) != 0
+                            && pyo3::ffi::PyList_GET_SIZE(row) as usize == n
+                            && extract_pylist_u32_into(row, n, dst.add(start(r)), inline_long)
+                    };
+                    #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+                    let par_ex = inline_long && num_threads != 1 && nrows > 1 && total_est >= PAR_DECODE_MIN_TOKS && parallel_ok();
+                    #[cfg(not(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))))]
+                    let par_ex = false;
+                    #[allow(unused_mut)]
+                    let mut done = Vec::new();
+                    if par_ex {
+                        #[cfg(all(Py_3_12, target_pointer_width = "64", not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+                        {
+                            // This thread holds the GIL throughout and runs no
+                            // Python code, so nothing can change the lists or
+                            // ints: workers read them directly (no C-API calls).
+                            let (lp, dp) = (ptr as usize, dst as usize);
+                            let idx: Vec<usize> = (0..nrows).collect();
+                            done = self.par_over(num_threads, &idx, |&r| (ends[r] - start(r)) * 4, |&r| {
+                                let row = pyo3::ffi::PyList_GET_ITEM(lp as *mut pyo3::ffi::PyObject, r as pyo3::ffi::Py_ssize_t);
+                                extract_pylist_u32_inline_only(row, ends[r] - start(r), (dp as *mut u32).add(start(r)))
+                            });
+                        }
                     }
-                    if ok && pyo3::ffi::PyErr_Occurred().is_null() {
-                        flat.set_len(off);
+                    // the others, and rows with other items (big ints, bools, ...)
+                    if (0..nrows).all(|r| done.get(r) == Some(&true) || read(r)) && pyo3::ffi::PyErr_Occurred().is_null() {
+                        flat.set_len(total_est);
                         (flat, ends)
                     } else {
                         pyo3::ffi::PyErr_Clear();
@@ -11808,15 +14801,43 @@ impl Tokenizer {
                         (flat, ends)
                     }
                 } else {
-                    let vecs = sequences.extract::<Vec<Vec<u32>>>()?;
-                    let total: usize = vecs.iter().map(|v| v.len()).sum();
-                    let mut flat = Vec::with_capacity(total);
-                    let mut ends = Vec::with_capacity(vecs.len());
-                    for v in vecs {
-                        flat.extend_from_slice(&v);
-                        ends.push(flat.len());
+                    // a list of arrays: read where they are
+                    let arrays = IntRows::of(py, ptr);
+                    let mut read: Option<(Vec<u32>, Vec<usize>)> = None;
+                    if let Some(rows) = arrays.as_ref().map(|a| a.rows.as_slice()) {
+                        let total: usize = rows.iter().map(|r| r.1).sum();
+                        // (false if an id is out of range)
+                        let nrows = rows.len();
+                        let get = |r: usize, buf: &mut Vec<u32>| copy_int_buf_to_u32(rows[r].0 as *const u8, rows[r].1, rows[r].2, buf);
+                        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+                        if !(decode_with_timestamps && self.whisper_ts_begin != u32::MAX) {
+                            let nt = if total < PAR_DECODE_MIN_TOKS || nrows <= 1 || !parallel_ok() { 1 } else { num_threads };
+                            if let Some(out) = self.decode_rows(py, nrows, nt, skip_special_tokens, |r| rows[r].1, get, |_| None) {
+                                return Ok(out);
+                            }
+                        }
+                        let (mut flat, mut ends, mut row) = (Vec::with_capacity(total), Vec::with_capacity(nrows), Vec::new());
+                        let ok = (0..nrows).all(|r| {
+                            let ok = get(r, &mut row);
+                            flat.extend_from_slice(&row);
+                            ends.push(flat.len());
+                            ok
+                        });
+                        read = ok.then_some((flat, ends));
                     }
-                    (flat, ends)
+                    if let Some(res) = read {
+                        res
+                    } else {
+                        let vecs = sequences.extract::<Vec<Vec<u32>>>()?;
+                        let total: usize = vecs.iter().map(|v| v.len()).sum();
+                        let mut flat = Vec::with_capacity(total);
+                        let mut ends = Vec::with_capacity(vecs.len());
+                        for v in vecs {
+                            flat.extend_from_slice(&v);
+                            ends.push(flat.len());
+                        }
+                        (flat, ends)
+                    }
                 }
             } else if pyo3::ffi::PyObject_CheckBuffer(ptr) != 0 {
                 let mut guard = PyBufGuard {
@@ -11835,6 +14856,15 @@ impl Tokenizer {
                             let nrows = *guard.view.shape as usize;
                             let ncols = *guard.view.shape.add(1) as usize;
                             let total = nrows.saturating_mul(ncols);
+                            #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+                            if !(decode_with_timestamps && self.whisper_ts_begin != u32::MAX) {
+                                let nt = if total < PAR_DECODE_MIN_TOKS || nrows <= 1 || !parallel_ok() { 1 } else { num_threads };
+                                let (at, width) = (guard.view.buf as usize, ncols * guard.view.itemsize as usize);
+                                let read = |r: usize, buf: &mut Vec<u32>| copy_int_buf_to_u32((at + r * width) as *const u8, ncols, kind, buf);
+                                if let Some(out) = self.decode_rows(py, nrows, nt, skip_special_tokens, |_| ncols, read, |_| None) {
+                                    return Ok(out);
+                                }
+                            }
                             let mut flat = Vec::new();
                             if copy_int_buf_to_u32(guard.view.buf as *const u8, total, kind, &mut flat) {
                                 let mut ends = Vec::with_capacity(nrows);
@@ -11876,7 +14906,6 @@ impl Tokenizer {
         };
 
         let nrows = row_ends.len();
-        const PAR_DECODE_MIN_TOKS: usize = 65_536;
         if num_threads == 1 || nrows <= 1 || !parallel_ok() || flat_ids.len() < PAR_DECODE_MIN_TOKS
         {
             let mut buf = Vec::with_capacity(256);
@@ -11901,8 +14930,9 @@ impl Tokenizer {
             }
         }
 
-        // Ensure decode_table is initialized once before fanning out across rayon.
+        // Tables built once before fanning out across rayon.
         let _ = self.decode_table();
+        let wide = !(decode_with_timestamps && self.whisper_ts_begin != u32::MAX) && self.wide_ok();
         let ranges: Vec<(usize, usize)> = {
             let mut v = Vec::with_capacity(nrows);
             let mut start = 0usize;
@@ -11912,32 +14942,54 @@ impl Tokenizer {
             }
             v
         };
-        let bufs: Vec<(Vec<u8>, bool)> = py.detach(|| {
-            self.par_over(
-                num_threads,
-                &ranges,
-                |&(a, b)| (b - a) * 4,
-                |&(a, b)| {
-                    self.gather_bytes_fast_opts(
-                        &flat_ids[a..b],
-                        skip_special_tokens,
-                        decode_with_timestamps,
-                        time_precision,
-                        segment_size,
-                    )
-                },
-            )
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        if let Some(raw) = raw_obj::current(py).filter(|_| wide) {
+            let ids = |r: usize| {
+                let (a, b): (usize, usize) = ranges[r];
+                &flat_ids[a..b]
+            };
+            if let Some(out) = self.texts_of_rows(py, raw, ranges.len(), num_threads, skip_special_tokens, |r| ids(r).len() * 4, |r, _| Some(Some(ids(r))), |_| None) {
+                return Ok(out);
+            }
+        }
+        if wide {
+            let _ = self.wide_decode();
+        }
+        // 1. each row's plan (parallel): chars and kind from the per-token
+        //    tables, or its gathered UTF-8 checked and measured
+        let plans: Vec<RowPlan> = py.detach(|| {
+            self.par_over(num_threads, &ranges, |&(a, b)| (b - a) * 4, |&(a, b)| {
+                self.plan_row(&flat_ids[a..b], wide, skip_special_tokens, decode_with_timestamps, time_precision, segment_size)
+            })
+        });
+        // 2. every `str` allocated at its final size and kind (GIL held)
+        let mut objs: Vec<usize> = Vec::with_capacity(nrows);
+        let mut datas: Vec<usize> = Vec::with_capacity(nrows);
+        for p in &plans {
+            let (o, d) = unsafe { Self::alloc_plan(py, p) };
+            if o.is_null() {
+                for &x in &objs {
+                    unsafe { pyo3::ffi::Py_DECREF(x as *mut pyo3::ffi::PyObject) };
+                }
+                return Err(PyErr::fetch(py));
+            }
+            objs.push(o as usize);
+            datas.push(d as usize);
+        }
+        // 3. text written into them (parallel; the strings are private until
+        //    the list below is returned)
+        let idx: Vec<usize> = (0..nrows).filter(|&i| datas[i] != 0).collect();
+        py.detach(|| {
+            self.par_over(num_threads, &idx, |&i| (ranges[i].1 - ranges[i].0) * 4, |&i| unsafe {
+                let (a, b) = ranges[i];
+                self.fill_plan(&plans[i], &flat_ids[a..b], skip_special_tokens, datas[i] as *mut u8);
+            })
         });
         unsafe {
             let outer = pyo3::ffi::PyList_New(nrows as pyo3::ffi::Py_ssize_t);
             assert!(!outer.is_null(), "list alloc");
-            for (r, (buf, is_ascii)) in bufs.iter().enumerate() {
-                let s = if *is_ascii {
-                    ascii_bytes_to_pystr(py, buf)
-                } else {
-                    bytes_to_pystr(py, buf)
-                };
-                pyo3::ffi::PyList_SET_ITEM(outer, r as pyo3::ffi::Py_ssize_t, s.into_ptr());
+            for (r, &o) in objs.iter().enumerate() {
+                pyo3::ffi::PyList_SET_ITEM(outer, r as pyo3::ffi::Py_ssize_t, o as *mut pyo3::ffi::PyObject);
             }
             Ok(Bound::from_owned_ptr(py, outer).cast_into_unchecked())
         }
@@ -11960,15 +15012,39 @@ impl Tokenizer {
         // 2. 1D C-contiguous integer buffer (numpy ndarray, torch CPU tensor,
         //    array.array): zero Python int unboxing!
         // 3. Fallback: generic PyO3 Vec<u32> extraction.
+        let tokens = &tuple_as_list(tokens);
         let ptr = tokens.as_ptr();
         let inline_long = pylong_inline_ok(py);
         // Reuse thread-local `s.utf8` so repeated `decode()` calls perform zero
         // Rust heap allocations (neither `Vec<u32>` nor `Vec<u8>`).
-        let fast_res: Option<Bound<'py, PyString>> = self.with_scratch(|s| unsafe {
+        let fast_res: Option<Bound<'py, PyString>> = Self::with_buffers(|s| unsafe {
             if pyo3::ffi::PyList_Check(ptr) != 0 {
                 let n = pyo3::ffi::PyList_GET_SIZE(ptr) as usize;
                 if n == 0 {
                     return Some(PyString::new(py, ""));
+                }
+                // ids that `encode` returned: known from their addresses
+                #[cfg(not(any(PyPy, GraalPy)))]
+                if let Some(pool) = int_pool::current() {
+                    s.out.clear();
+                    s.out.reserve(n);
+                    if pool.read((*(ptr as *mut pyo3::ffi::PyListObject)).ob_item, n, s.out.as_mut_ptr()) == n {
+                        s.out.set_len(n);
+                        let r = self.decode_slice_to_pystr(
+                            py,
+                            &s.out,
+                            skip_special_tokens,
+                            decode_with_timestamps,
+                            time_precision,
+                            segment_size,
+                            &mut s.utf8,
+                        );
+                        s.out.clear();
+                        if s.out.capacity() > 1 << 18 {
+                            s.out = Vec::new();
+                        }
+                        return Some(r);
+                    }
                 }
                 if !(decode_with_timestamps && self.whisper_ts_begin != u32::MAX) {
                     if let Some(is_ascii) = self.gather_pylist_fused_into(
@@ -11987,6 +15063,8 @@ impl Tokenizer {
                     }
                     pyo3::ffi::PyErr_Clear();
                 }
+                // (an item's class may have code that changed the list)
+                let n = pyo3::ffi::PyList_GET_SIZE(ptr) as usize;
                 if n <= 2048 {
                     let mut stack = [std::mem::MaybeUninit::<u32>::uninit(); 2048];
                     if extract_pylist_u32_into(ptr, n, stack.as_mut_ptr() as *mut u32, inline_long) {
@@ -12074,7 +15152,7 @@ impl Tokenizer {
             return Ok(res);
         }
         let ids: Vec<u32> = tokens.extract()?;
-        Ok(self.with_scratch(|s| {
+        Ok(Self::with_buffers(|s| {
             self.decode_slice_to_pystr(
                 py,
                 &ids,
@@ -12103,7 +15181,7 @@ impl Tokenizer {
         let ids = unsafe {
             std::slice::from_raw_parts(view.buf_ptr() as *const u32, view.item_count())
         };
-        Ok(self.with_scratch(|s| {
+        Ok(Self::with_buffers(|s| {
             self.decode_slice_to_pystr(py, ids, false, false, 0.02, 1500, &mut s.utf8)
         }))
     }
@@ -12315,14 +15393,12 @@ impl DecodeStream {
                         let save_len = self.pending.len();
                         let mut ok = true;
                         for i in 0..n {
-                            let item = pyo3::ffi::PyList_GET_ITEM(ptr, i as pyo3::ffi::Py_ssize_t);
-                            let val = pyo3::ffi::PyLong_AsLongLong(item);
-                            if val < 0 || val > u32::MAX as i64 || !pyo3::ffi::PyErr_Occurred().is_null() {
+                            let Some(id) = id_of_item(ptr, n, i) else {
                                 pyo3::ffi::PyErr_Clear();
                                 ok = false;
                                 break;
-                            }
-                            Self::append_token_bytes(&tok, skip_special, &mut self.pending, val as u32);
+                            };
+                            Self::append_token_bytes(&tok, skip_special, &mut self.pending, id);
                         }
                         if ok {
                             handled = true;
@@ -13053,6 +16129,249 @@ mod split_point_tests {
                 let loose = split(false);
                 assert!(loose[1..loose.len() - 1].iter().any(|&p| ws_before(p)), "seg {seg}: BlockScan rule changed");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wide_decode_tests {
+    use super::*;
+
+    /// Short tokens in one step, against the general classifier.
+    #[test]
+    fn wide_meta_at_matches() {
+        const BYTES: [u8; 30] = [
+            0, b'A', 0x7F, 0x80, 0x81, 0x8F, 0x90, 0x9F, 0xA0, 0xA1, 0xBF, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xF8, 0xFF,
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let mut complete = 0;
+        for i in 0..1_500_000 {
+            let len = below(14);
+            let mut b: Vec<u8> = Vec::new();
+            while b.len() < len {
+                if i % 3 == 0 {
+                    b.push(BYTES[below(BYTES.len())]);
+                } else {
+                    let c = char::from_u32([0x80, 0x800, 0x1_0000, 0x11_0000][below(4)] - 1 - below(0x100) as u32).unwrap_or('x');
+                    b.extend(c.to_string().bytes());
+                }
+            }
+            b.truncate(len);
+            // what follows a token must not matter
+            let want = wide_meta(&b);
+            b.extend((0..below(20)).map(|_| BYTES[below(BYTES.len())]));
+            assert_eq!(wide_meta_at(&b, 0, len), want, "{:x?}", &b[..len]);
+            complete += (want.0 & WM_COMPLETE != 0) as usize;
+        }
+        assert!(complete > 300_000, "{complete}");
+    }
+
+    /// The per-token UTF-8 automaton (`wide_meta` + `wide_plan`) must decide
+    /// validity, char count and `str` kind of a row exactly as decoding the
+    /// row's concatenated bytes does, and `decode_piece` must rebuild the
+    /// chars: rows are real text cut into random pieces (every boundary
+    /// range: E0/ED/F0/F4 seconds, Latin-1, astral), with mutations.
+    #[test]
+    fn wide_plan_matches_utf8_decoding() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let ranges: [(u32, u32); 14] = [
+            (0x20, 0x7E), (0xA0, 0xFF), (0x100, 0x7FF), (0x800, 0x8FF), (0xFFF, 0x1000), (0x4E00, 0x9FFF),
+            (0xD000, 0xD7FF), (0xE000, 0xE0FF), (0xFF00, 0xFFFF), (0x10000, 0x100FF), (0x3FFFF, 0x40000),
+            (0xFFF00, 0x100000), (0x10FF00, 0x10FFFF), (0x0, 0x7F),
+        ];
+        let mut vocab: Vec<Vec<u8>> = (0u16..256).map(|b| vec![b as u8]).collect();
+        let mut index: HashMap<Vec<u8>, u32> = vocab.iter().enumerate().map(|(i, v)| (v.clone(), i as u32)).collect();
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        for _ in 0..60_000 {
+            let nch = 1 + rnd(12) as usize;
+            let mut text = String::new();
+            for _ in 0..nch {
+                let (lo, hi) = ranges[rnd(ranges.len() as u64) as usize];
+                if let Some(c) = char::from_u32(lo + rnd((hi - lo + 1) as u64) as u32) {
+                    text.push(c);
+                }
+            }
+            let mut b = text.into_bytes();
+            match rnd(10) {
+                0 if !b.is_empty() => {
+                    let i = rnd(b.len() as u64) as usize;
+                    b[i] = rnd(256) as u8;
+                }
+                1 if !b.is_empty() => {
+                    b.remove(rnd(b.len() as u64) as usize);
+                }
+                _ => {}
+            }
+            let mut row = Vec::new();
+            let mut i = 0usize;
+            while i < b.len() {
+                let l = (1 + rnd(5) as usize).min(b.len() - i);
+                let piece = b[i..i + l].to_vec();
+                let id = *index.entry(piece.clone()).or_insert_with(|| {
+                    vocab.push(piece);
+                    (vocab.len() - 1) as u32
+                });
+                row.push(id);
+                i += l;
+            }
+            rows.push(row);
+        }
+        let (meta, piece): (Vec<u32>, Vec<u16>) = vocab.iter().map(|v| wide_meta(v)).unzip();
+        let w = WideDecode { meta, piece, e2: Vec::new(), arena2: Vec::new() };
+        let (mut valid, mut split) = (0usize, 0usize);
+        for row in &rows {
+            let bytes: Vec<u8> = row.iter().flat_map(|&t| vocab[t as usize].iter().copied()).collect();
+            let want = std::str::from_utf8(&bytes).ok().map(|t| {
+                let mx = t.chars().map(|c| c as u32).max().unwrap_or(0);
+                (t.chars().count(), if mx < 0x80 { 0 } else if mx < 0x100 { 1 } else if mx < 0x10000 { 2 } else { 3 })
+            });
+            let got = Tokenizer::wide_plan(&w, row, false);
+            assert_eq!(got, want, "row {:?} bytes {:x?}", row, bytes);
+            if let Some(t) = want.and(std::str::from_utf8(&bytes).ok()) {
+                valid += 1;
+                // decode_piece's carry decoder over every token rebuilds the text
+                let (mut cp, mut need, mut out) = (0u32, 0u32, Vec::new());
+                for &tk in row {
+                    utf8_carry(&vocab[tk as usize], &mut cp, &mut need, |c| out.push(c));
+                }
+                assert_eq!(out, t.chars().map(|c| c as u32).collect::<Vec<_>>());
+                split += row.iter().any(|&tk| w.meta[tk as usize] & WM_COMPLETE == 0) as usize;
+            }
+        }
+        assert!(valid > 30_000 && split > 20_000, "valid {valid} split {split}");
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    /// Every position the cut filter reports (any byte position, valid
+    /// character boundary or not) is spanned by no merge pair (brute force
+    /// over the vocabulary), and encoding long chunks through their cut points
+    /// equals the plain chunk encoding.
+    /// `TUETOKEN_TOKENIZERS=a.json,b.json cargo test --release cut_points -- --nocapture`
+    /// (`CUT_ITERS` overrides the per-tokenizer chunk count).
+    #[test]
+    fn cut_points_exact() {
+        let Ok(paths) = std::env::var("TUETOKEN_TOKENIZERS") else {
+            eprintln!("cut_points_exact: TUETOKEN_TOKENIZERS not set, skipping");
+            return;
+        };
+        let iters: usize = std::env::var("CUT_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        let mut alpha: Vec<Vec<u8>> = Vec::new();
+        let mut push = |c: char| alpha.push(c.to_string().into_bytes());
+        for c in "的一是不了在人有我他这个们中来上大为和国地到以说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实".chars() { push(c); }
+        for cp in (0x4E00u32..0x9FA5).step_by(89) { push(char::from_u32(cp).unwrap()); }
+        for c in "のにはをたがでてとしれさあるいうかなこもっすまよりおくけやらんだ日本語東京ですますアイウエオカキクケコサシスセソタチツテトナニヌネノマミムメモラリルレロンー".chars() { push(c); }
+        for cp in (0x3041u32..0x30FA).step_by(5) { push(char::from_u32(cp).unwrap()); }
+        for cp in (0x0E01u32..0x0E5B).step_by(2) { push(char::from_u32(cp).unwrap()); }
+        for cp in (0xAC00u32..0xD7A3).step_by(307) { push(char::from_u32(cp).unwrap()); }
+        for c in "приветмирабвгдеёжзийклмнопрстуфхцчшщъыьэюяمرحباالعربيةéèàüöñçßøåæœ€£¥©®°±²³µ¶·×÷‘’“”–—…•™←→∑√∞≈≠≤≥□■●★☆♥♪、。，！？：；（）《》「」【】😀🎉🇩🇪".chars() { push(c); }
+        for c in " \n\t.,'\"-_abcxyzABCXYZ0123456789".chars() { push(c); }
+        for b in [0x80u8, 0xBF, 0xC3, 0xE3, 0xE4, 0xE6, 0xF0, 0xFF] { alpha.push(vec![b]); } // raw / invalid bytes
+        let mut rng = 0x2545F4914F6CDD1Du64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for path in paths.split(',') {
+            let t = Tokenizer::new(path).unwrap();
+            let Some(cf) = t.build_cut_filter() else {
+                eprintln!("{path}: cut filter not applicable, skipped");
+                continue;
+            };
+            let _ = t.cut.set(t.build_cut_filter());
+            let mut ids: FxHashMap<&[u8], Vec<u32>> = FxHashMap::default();
+            let mut maxlen = 1usize;
+            for (id, &(o, l)) in t.byte_span.iter().enumerate() {
+                if l > 0 {
+                    ids.entry(&t.byte_arena[o as usize..(o + l) as usize]).or_default().push(id as u32);
+                    maxlen = maxlen.max(l as usize);
+                }
+            }
+            let spanned = |c: &[u8], p: usize| -> bool {
+                for i in p.saturating_sub(maxlen)..p {
+                    let Some(la) = ids.get(&c[i..p]) else { continue };
+                    for j in p + 1..=c.len().min(p + maxlen) {
+                        let Some(lb) = ids.get(&c[p..j]) else { continue };
+                        for &a in la {
+                            for &b in lb {
+                                if t.map.lookup_rank(a, b) != u32::MAX {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+            let mut s = Scratch::default();
+            let (mut bnd, mut cuts, mut brute, mut long_chunks, mut cut_chunks) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut chunk: Vec<u8> = Vec::new();
+            for it in 0..iters {
+                chunk.clear();
+                let n = 6 + (next() % 60) as usize;
+                let mixed = next() % 5 == 0;
+                let base = (next() % alpha.len() as u64) as usize;
+                for _ in 0..n {
+                    let i = if mixed || next() % 6 == 0 {
+                        (next() % alpha.len() as u64) as usize
+                    } else {
+                        // mostly characters near `base` (same script)
+                        (base + (next() % 24) as usize) % alpha.len()
+                    };
+                    chunk.extend_from_slice(&alpha[i]);
+                }
+                let c = &chunk[..];
+                let check = it % 4 == 0;
+                let mut any_cut = false;
+                for p in 3..(c.len() + 1).saturating_sub(3) {
+                    if c[p - 1] & 0xC0 != 0x80 || c[p] & 0xF0 != 0xE0 {
+                        assert!(!cf.is_cut(c, p), "{path}: cut at an untested position {p}");
+                        continue;
+                    }
+                    bnd += 1;
+                    if cf.is_cut(c, p) {
+                        cuts += 1;
+                        any_cut = true;
+                        if check {
+                            brute += 1;
+                            assert!(!spanned(c, p), "{path}: filter cut at {p} is spanned: {:?}", String::from_utf8_lossy(c));
+                        }
+                    }
+                }
+                if c.len() > chunk_table::MAX_KEY {
+                    long_chunks += 1;
+                    cut_chunks += any_cut as usize;
+                    s.out.clear();
+                    t.process_chunk(c, &mut s, Merge::Auto);
+                    let want = s.out.clone();
+                    s.out.clear();
+                    s.cut_miss = 0; // always take the cut path here
+                    let _ = t.process_long(c, 0, c.len(), c.len(), &mut s);
+                    assert_eq!(s.out, want, "{path}: {:?}", String::from_utf8_lossy(c));
+                }
+            }
+            eprintln!(
+                "{path}: {cuts}/{bnd} tested positions are cuts ({:.1}%), {brute} brute-force verified; {long_chunks} long chunks equal ({cut_chunks} with cuts)",
+                100.0 * cuts as f64 / bnd.max(1) as f64
+            );
+            assert!(cuts > bnd / 10 && cut_chunks > long_chunks / 4, "{path}: too few cuts to test anything");
         }
     }
 }

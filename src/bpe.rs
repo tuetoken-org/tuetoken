@@ -8,6 +8,10 @@ struct Entry {
     rank: u32,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[path = "bpe_x16.rs"]
+pub(crate) mod x16;
+
 const PACK_RANK_BITS: u32 = 22;
 const PACK_RANK_MASK: u32 = (1u32 << PACK_RANK_BITS) - 1;
 const PACK_KEY_MASK: u64 = !(PACK_RANK_MASK as u64);
@@ -199,7 +203,7 @@ impl MergeMap {
             Vec::new()
         };
 
-        let mut can_lr = vec![0u8; (vocab_n + 3) >> 2];
+        let mut can_lr = vec![0u8; ((vocab_n + 3) >> 2).next_multiple_of(4)];
         let mut dense = crate::chunk_table::HugeVec::<u16>::filled_byte(1usize << (DENSE_BITS * 2), 0xFF);
         let mut has_dense_overflow = false;
         let total_nb = (cap >> 3).max(16);
@@ -853,6 +857,9 @@ impl MergeMap {
                 }
             }
         }
+        if !self.has_byte_shield {
+            self.has_byte_shield = self.plain_shields(singleton, merges, &mut sl_tbl, &mut sr_tbl);
+        }
         let mut bp = vec![0u64; 1 << 16];
         for i in 0..(1 << 16) {
             let r = rank_tbl[i];
@@ -869,6 +876,89 @@ impl MergeMap {
                 | (b0_lr << 50);
         }
         self.byte_pair = bp;
+        true
+    }
+
+    /// The shields of [`Self::byte_pair`] for merges in any order (without
+    /// `create_rank`): the lowest rank of a merge `(x, b1)` with
+    /// `last_byte(x) == b0` (left), or `(b0, y)` with `first_byte(y) == b1`
+    /// (right). `false` if the bytes of a token are not well defined.
+    ///
+    /// A pair of bytes with a rank `r` below both shields is merged before
+    /// anything else can take one of the two, so it may be merged first, if
+    /// the token `t` it makes then waits for its turn: no merge of `t` with a
+    /// neighbour may have a rank below `r`. Vocabularies whose merges are in
+    /// creation order have none. Where there is one, the shield for that
+    /// neighbour is lowered until it stops the pair.
+    fn plain_shields(&self, singleton: &[i32; 256], merges: &[(u32, u32, u32)], sl: &mut [u16], sr: &mut [u16]) -> bool {
+        const NONE: u32 = u32::MAX;
+        const SINGLE: u32 = 1 << 16;
+        // first byte << 8 | last byte of every token that merges can make
+        let mut edge = vec![NONE; self.vocab_n];
+        for (b, &t) in singleton.iter().enumerate() {
+            let e = &mut edge[t as usize];
+            if *e != NONE {
+                return false;
+            }
+            *e = SINGLE | (b as u32) << 8 | b as u32;
+        }
+        let of = |v: &[u32], t: u32| v.get(t as usize).copied().unwrap_or(NONE);
+        // A token may be used by a merge before the merge that makes it.
+        let (mut new, mut skipped) = (true, true);
+        while new && skipped {
+            (new, skipped) = (false, false);
+            for &(a, b, t) in merges {
+                let (ea, eb, et) = (of(&edge, a), of(&edge, b), of(&edge, t));
+                if ea == NONE || eb == NONE {
+                    skipped = true;
+                    continue;
+                }
+                let e = (ea & 0xFF00) | (eb & 0xFF);
+                if et == NONE && (t as usize) < edge.len() {
+                    edge[t as usize] = e;
+                    new = true;
+                } else if et != e {
+                    return false;
+                }
+            }
+        }
+        sl.fill(DENSE_OVERFLOW);
+        sr.fill(DENSE_OVERFLOW);
+        // rank of the pair of bytes that makes a token
+        let mut pair = vec![NONE; self.vocab_n];
+        // higher ranks are no limit, and not in the first pass
+        let low = || merges.iter().enumerate().take(DENSE_OVERFLOW as usize);
+        for (r, &(a, b, t)) in low() {
+            let (ea, eb) = (of(&edge, a), of(&edge, b));
+            if ea == NONE || eb == NONE {
+                continue;
+            }
+            let at = ((ea & 0xFF) << 8 | eb >> 8 & 0xFF) as usize;
+            if eb & SINGLE != 0 {
+                sl[at] = sl[at].min(r as u16);
+            }
+            if ea & SINGLE != 0 {
+                sr[at] = sr[at].min(r as u16);
+            }
+            if ea & eb & SINGLE != 0 {
+                pair[t as usize] = r as u32;
+            }
+        }
+        for (r, &(a, b, _)) in low() {
+            let (ea, eb) = (of(&edge, a), of(&edge, b));
+            if ea == NONE || eb == NONE {
+                continue;
+            }
+            let at = ((ea & 0xFF) << 8 | eb >> 8 & 0xFF) as usize;
+            let (pa, pb) = (of(&pair, a), of(&pair, b));
+            // `b` (or `a`) is made of two bytes, but only after this merge
+            if pb != NONE && pb > r as u32 {
+                sl[at] = sl[at].min(pb as u16);
+            }
+            if pa != NONE && pa > r as u32 {
+                sr[at] = sr[at].min(pa as u16 - 1);
+            }
+        }
         true
     }
 
@@ -1659,8 +1749,21 @@ fn bpe_x86_tier() -> u8 {
 /// slots (`did[64]` unpacked from `targets[rank]` in 1 load), stack `lr[65]`
 /// sentinel cache, overlapped `dense`/`bloom` loads, OOO latency-hiding 2-way
 /// ILP `active: u64` min-reduction, and 64B cache-line SIMD bucket probing.
+///
+/// Optional arguments (the three-argument form is the production setting):
+/// - `$two_pass(n, sparse, gated) -> bool`: look the initial pairs up in two
+///   passes (see `small_two_pass`) instead of the single branchy pass;
+/// - `$early_prefetch`: in the merge loop, start fetching a non-dense pair's
+///   bucket line together with its Bloom word, so a Bloom hit's probe does not
+///   wait for a second serial cache miss (production: `SMALL_EARLY_PREFETCH`);
+/// - `$alive_gather`: gather the result from a bitmask of live positions
+///   instead of walking `next[]` (a chain of dependent loads).
+/// None of them changes which merges run or their order.
 macro_rules! merge_small_ll_body {
-    ($tokens:expr, $map:expr, $probe:ident) => {{
+    ($tokens:expr, $map:expr, $probe:ident) => {
+        merge_small_ll_body!($tokens, $map, $probe, small_two_pass, SMALL_EARLY_PREFETCH, true)
+    };
+    ($tokens:expr, $map:expr, $probe:ident, $two_pass:expr, $early_prefetch:expr, $alive_gather:expr) => {{
         let n = $tokens.len();
         debug_assert!((2..=MAX_SMALL).contains(&n) && !$map.buckets.is_empty());
         if n == 2 {
@@ -1745,13 +1848,22 @@ macro_rules! merge_small_ll_body {
         let did = did_buf.as_mut_ptr() as *mut u16;
         let lr = lr_buf.as_mut_ptr() as *mut u8;
         let mut or_did = 0u32;
+        // Symbols outside `dense`, and adjacent pairs `can_lr` rules out (the
+        // count starts at -1: `lr_prev = 0` makes symbol 0 count as gated).
+        let mut n_sparse = 0usize;
+        let mut n_gated = usize::MAX;
+        let mut lr_prev = 0u8;
         for i in 0..n {
             let t = *$tokens.get_unchecked(i);
             let d = $map.dense_slot(t);
+            let l = $map.lr_bits(t);
             *tok.add(i) = t;
             *did.add(i) = d.min(DENSE_N) as u16;
-            *lr.add(i) = $map.lr_bits(t);
+            *lr.add(i) = l;
             or_did |= d;
+            n_sparse += (d >= DENSE_N) as usize;
+            n_gated = n_gated.wrapping_add(((lr_prev & 1) & (l >> 1) == 0) as usize);
+            lr_prev = l;
         }
         let nr = n - 1;
         let mut rnk_buf = std::mem::MaybeUninit::<[u32; MAX_SMALL]>::uninit();
@@ -1790,6 +1902,65 @@ macro_rules! merge_small_ll_body {
                     active |= (valid as u64) << i;
                     best = best.min(if valid { p } else { u32::MAX });
                     d0 = d1;
+                }
+            }
+        } else if $two_pass(n, n_sparse, n_gated) {
+            // Mostly non-dense chunk with many can_lr-impossible pairs (CJK and the
+            // like, see `small_two_pass`): two passes over the pairs instead of
+            // one branchy pass. Pass 1 has no data-dependent branch: every pair
+            // issues one `dense` load and one `bloom` load (a pair that is not in
+            // `dense` reads the hot entry 0 and is masked out; a pair that is in
+            // `dense` reads the hot bloom word 0), so all of the chunk's loads are
+            // in flight at once and the dense / can_lr / bloom outcomes no longer
+            // feed mispredicted branches. Pass 2 probes the buckets of the Bloom
+            // survivors only. Every pair gets exactly the rank `lookup_rank` gives
+            // it, so the result is unchanged.
+            let mut kh_buf = std::mem::MaybeUninit::<[u64; MAX_SMALL]>::uninit();
+            let mut bk_buf = std::mem::MaybeUninit::<[u32; MAX_SMALL]>::uninit();
+            let khs = kh_buf.as_mut_ptr() as *mut u64;
+            let bks = bk_buf.as_mut_ptr() as *mut u32;
+            let dp = $map.dense.as_ptr();
+            let blp = $map.bloom.as_ptr();
+            let mut cand = 0u64;
+            for i in 0..nr {
+                let t0 = *tok.add(i);
+                let t1 = *tok.add(i + 1);
+                let d0 = *did.add(i) as u32;
+                let d1 = *did.add(i + 1) as u32;
+                let in_dense = (d0 | d1) < DENSE_N;
+                let gate = ((*lr.add(i) & 1) & (*lr.add(i + 1) >> 1)) != 0;
+                let kh = MergeMap::pack_key(t0, t1);
+                let h = MergeMap::hash_packed(kh);
+                let b = if in_dense { 0 } else { $map.bucket_of(t0, t1, h) };
+                let w = *blp.add(b);
+                let di = if in_dense { ((d0 as usize) << DENSE_BITS) | (d1 as usize) } else { 0 };
+                let dv = *dp.add(di);
+                let dv = if in_dense { dv } else { DENSE_NONE };
+                cand |= ((!in_dense & gate & MergeMap::bloom_hit(w, h)) as u64) << i;
+                *khs.add(i) = kh;
+                *bks.add(i) = b as u32;
+                let r = if dv < DENSE_OVERFLOW {
+                    dv as u32
+                } else if dv == DENSE_NONE {
+                    u32::MAX
+                } else {
+                    $map.probe_dense_overflow(t0, t1)
+                };
+                let valid = r != u32::MAX;
+                let p = (r << 6) | (i as u32);
+                *rnk.add(i) = p;
+                active |= (valid as u64) << i;
+                best = best.min(if valid { p } else { u32::MAX });
+            }
+            while cand != 0 {
+                let i = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let r = $map.$probe(*khs.add(i), *bks.add(i) as usize);
+                if r != u32::MAX {
+                    let p = (r << 6) | (i as u32);
+                    *rnk.add(i) = p;
+                    active |= 1u64 << i;
+                    best = best.min(p);
                 }
             }
         } else {
@@ -1839,12 +2010,15 @@ macro_rules! merge_small_ll_body {
             std::ptr::copy_nonoverlapping(INIT_PREV.as_ptr(), prev, 64);
             std::ptr::copy_nonoverlapping(INIT_NEXT.as_ptr(), next, 64);
         }
+        // Live positions, for the final gather (no dependent `next[]` walk).
+        let mut alive: u64 = if n == MAX_SMALL { !0 } else { (1u64 << n) - 1 };
         loop {
             let rank = best >> 6;
             let bi = (best & 63) as usize;
             let (merged, mdid, mlr) = $map.target_did_lr_unchecked(rank);
             let r = *next.add(bi) as usize;
             let rr = *next.add(r) as usize;
+            alive &= !(1u64 << r);
             *tok.add(bi) = merged;
             *did.add(bi) = mdid as u16;
             *next.add(bi) = rr as u8;
@@ -1872,6 +2046,9 @@ macro_rules! merge_small_ll_body {
                         let kh_r = MergeMap::pack_key(merged, tr);
                         let hr = MergeMap::hash_packed(kh_r);
                         let b_r = $map.bucket_of(merged, tr, hr);
+                        if $early_prefetch {
+                            $map.prefetch_bucket_packed(b_r);
+                        }
                         let wr = *$map.bloom.get_unchecked(b_r);
                         let vl = *$map.dense.get_unchecked(((dl_did as usize) << DENSE_BITS) | (mdid as usize));
                         let rl = $map.decode_dense(vl, tl, merged);
@@ -1885,6 +2062,9 @@ macro_rules! merge_small_ll_body {
                         let kh_l = MergeMap::pack_key(tl, merged);
                         let hl = MergeMap::hash_packed(kh_l);
                         let b_l = $map.bucket_of(tl, merged, hl);
+                        if $early_prefetch {
+                            $map.prefetch_bucket_packed(b_l);
+                        }
                         let wl = *$map.bloom.get_unchecked(b_l);
                         let vr = *$map.dense.get_unchecked(((mdid as usize) << DENSE_BITS) | (dr_did as usize));
                         let rr_v = $map.decode_dense(vr, merged, tr);
@@ -1900,14 +2080,22 @@ macro_rules! merge_small_ll_body {
                         let hl = MergeMap::hash_packed(kh_l);
                         let hr = MergeMap::hash_packed(kh_r);
                         let b_l = $map.bucket_of(tl, merged, hl);
+                        if $early_prefetch {
+                            $map.prefetch_bucket_packed(b_l);
+                        }
                         let b_r = $map.bucket_of(merged, tr, hr);
+                        if $early_prefetch {
+                            $map.prefetch_bucket_packed(b_r);
+                        }
                         let bp = $map.bloom.as_ptr();
                         let wl = *bp.add(b_l);
                         let wr = *bp.add(b_r);
                         let ok_l = MergeMap::bloom_hit(wl, hl);
                         let ok_r = MergeMap::bloom_hit(wr, hr);
                         if ok_l && ok_r {
-                            $map.prefetch_bucket_packed(b_r);
+                            if !$early_prefetch {
+                                $map.prefetch_bucket_packed(b_r);
+                            }
                             ($map.$probe(kh_l, b_l), $map.$probe(kh_r, b_r))
                         } else {
                             (
@@ -1925,6 +2113,9 @@ macro_rules! merge_small_ll_body {
                         let kh_l = MergeMap::pack_key(tl, merged);
                         let hl = MergeMap::hash_packed(kh_l);
                         let b_l = $map.bucket_of(tl, merged, hl);
+                        if $early_prefetch {
+                            $map.prefetch_bucket_packed(b_l);
+                        }
                         if $map.bloom_may_contain_b(hl, b_l) {
                             $map.$probe(kh_l, b_l)
                         } else {
@@ -1941,6 +2132,9 @@ macro_rules! merge_small_ll_body {
                         let kh_r = MergeMap::pack_key(merged, tr);
                         let hr = MergeMap::hash_packed(kh_r);
                         let b_r = $map.bucket_of(merged, tr, hr);
+                        if $early_prefetch {
+                            $map.prefetch_bucket_packed(b_r);
+                        }
                         if $map.bloom_may_contain_b(hr, b_r) {
                             $map.$probe(kh_r, b_r)
                         } else {
@@ -2000,11 +2194,20 @@ macro_rules! merge_small_ll_body {
         }
         $tokens.clear();
         let mut wp = $tokens.as_mut_ptr();
-        let mut cur = 0usize;
-        while cur < n {
-            *wp = *tok.add(cur);
-            wp = wp.add(1);
-            cur = *next.add(cur) as usize;
+        if $alive_gather {
+            let mut a = alive;
+            while a != 0 {
+                *wp = *tok.add(a.trailing_zeros() as usize);
+                wp = wp.add(1);
+                a &= a - 1;
+            }
+        } else {
+            let mut cur = 0usize;
+            while cur < n {
+                *wp = *tok.add(cur);
+                wp = wp.add(1);
+                cur = *next.add(cur) as usize;
+            }
         }
         $tokens.set_len(wp.offset_from($tokens.as_ptr()) as usize);
     }};
@@ -2040,8 +2243,67 @@ unsafe fn merge_small_ll_default(tokens: &mut Vec<u32>, map: &MergeMap) {
     merge_small_ll_body!(tokens, map, probe_bucket_scalar)
 }
 
+/// Pair-lookup choice for a small chunk that is not all-dense (`n` symbols,
+/// `sparse` of them outside `dense`, `gated` adjacent pairs ruled out by
+/// `can_lr`): the two-pass lookup when at least half the symbols are sparse and
+/// at least 1/8 of the pairs are impossible. Those chunks (CJK and the like)
+/// have many negative pairs whose outcome the single pass's branches cannot
+/// predict; mostly-dense chunks, and sparse chunks whose pairs mostly do merge
+/// (Cyrillic or Arabic on vocabs without them in `dense`), predict well and
+/// keep the single pass.
+#[inline(always)]
+fn small_two_pass(n: usize, sparse: usize, gated: usize) -> bool {
+    2 * sparse >= n && 8 * gated >= n
+}
+
+/// Early bucket prefetch in the small kernel's merge loop. It also fetches the
+/// bucket line of every Bloom-negative pair; that measured as a small gain on
+/// aarch64 (Apple M4), the only target it has been measured on, so other
+/// targets keep the previous version's prefetch placement.
+const SMALL_EARLY_PREFETCH: bool = cfg!(target_arch = "aarch64");
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of the small kernel's knobs for in-process A/B runs:
+    /// `two_pass_mode | (early_prefetch << 8) | (alive_gather << 9)` with mode
+    /// 0 = never two-pass, 1 = always, 2 = `small_two_pass` (all knobs off is
+    /// the previous version); `usize::MAX` = no override. Per thread, so tests
+    /// that run in parallel never see each other's setting.
+    pub(crate) static SMALL_KNOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+#[cfg(test)]
+pub(crate) const SMALL_KNOBS_PREVIOUS: usize = 0;
+#[cfg(test)]
+pub(crate) const SMALL_KNOBS_CURRENT: usize = 2 | ((SMALL_EARLY_PREFETCH as usize) << 8) | 512;
+
+#[cfg(test)]
+#[inline]
+unsafe fn merge_small_ll_knobs(tokens: &mut Vec<u32>, map: &MergeMap, mode: usize, pf: bool, ag: bool) {
+    let two_pass = |n: usize, sparse: usize, gated: usize| match mode {
+        0 => false,
+        1 => true,
+        _ => small_two_pass(n, sparse, gated),
+    };
+    #[cfg(target_arch = "aarch64")]
+    {
+        merge_small_ll_body!(tokens, map, probe_bucket_neon, two_pass, pf, ag)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        merge_small_ll_body!(tokens, map, probe_bucket_best, two_pass, pf, ag)
+    }
+}
+
 #[inline]
 fn merge_small_canonical(tokens: &mut Vec<u32>, map: &MergeMap) {
+    #[cfg(test)]
+    {
+        let k = SMALL_KNOBS.with(|k| k.get());
+        if k != usize::MAX {
+            unsafe { merge_small_ll_knobs(tokens, map, k & 0xFF, (k >> 8) & 1 != 0, (k >> 9) & 1 != 0) };
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match bpe_x86_tier() {
@@ -3322,11 +3584,14 @@ mod tests {
     /// Brute-force canonical BPE (HF/tiktoken semantics): repeatedly merge the
     /// single adjacent pair of globally-lowest rank (leftmost on ties), re-evaluate.
     fn canonical(seq: &[u32], merges: &[(u32, u32, u32)]) -> Vec<u32> {
-        use std::collections::HashMap;
-        let mut rank: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
-        for (i, &(a, b, t)) in merges.iter().enumerate() {
-            rank.insert((a, b), (i as u32, t));
-        }
+        canonical_ranked(seq, &rank_map(merges))
+    }
+
+    fn rank_map(merges: &[(u32, u32, u32)]) -> std::collections::HashMap<(u32, u32), (u32, u32)> {
+        merges.iter().enumerate().map(|(i, &(a, b, t))| ((a, b), (i as u32, t))).collect()
+    }
+
+    fn canonical_ranked(seq: &[u32], rank: &std::collections::HashMap<(u32, u32), (u32, u32)>) -> Vec<u32> {
         let mut v = seq.to_vec();
         loop {
             let mut best = u32::MAX;
@@ -3474,6 +3739,112 @@ mod tests {
         }
     }
 
+    /// A random vocabulary over the bytes `0..16` and its merges, in creation
+    /// order or shuffled (a token may then be used by an earlier merge than
+    /// the one that makes it). Returns the byte tokens and the merges.
+    fn random_vocab(seed: &mut u64, n: usize, shuffled: bool) -> ([i32; 256], Vec<(u32, u32, u32)>) {
+        let flip = (lcg(seed) as usize) % 256;
+        let sing: [i32; 256] = std::array::from_fn(|b| (b ^ flip) as i32);
+        let (mut merges, mut seen) = (Vec::new(), HashSet::new());
+        let mut next = 256u32;
+        while merges.len() < n {
+            let mut pick = || match lcg(seed) % 4 {
+                0 => (((lcg(seed) as usize) % 16) ^ flip) as u32,
+                _ => 256 + (lcg(seed) as u32) % (next - 256).max(1),
+            };
+            let (a, b) = (pick().min(next - 1), pick().min(next - 1));
+            if seen.insert((a, b)) {
+                merges.push((a, b, next));
+                next += 1;
+            } else if merges.len() < 300 {
+                // small vocabularies fill up: byte pairs first
+                let (a, b) = ((merges.len() % 16 ^ flip) as u32, (merges.len() / 16 % 16 ^ flip) as u32);
+                if seen.insert((a, b)) {
+                    merges.push((a, b, next));
+                    next += 1;
+                }
+            }
+        }
+        if shuffled {
+            for i in (1..merges.len()).rev() {
+                merges.swap(i, (lcg(seed) as usize) % (i + 1));
+            }
+        }
+        (sing, merges)
+    }
+
+    /// The first pass over byte pairs for merges in any order (shields that
+    /// do not know when a token was made), against the canonical merge.
+    #[test]
+    fn plain_shields_exact_fuzz() {
+        let mut seed = 0x0DD_5EEDu64;
+        for trial in 0..60 {
+            let (sing, merges) = random_vocab(&mut seed, 200 + trial * 40, true);
+            let mut map = MergeMap::new(&merges);
+            assert!(map.init_byte_tables(&sing, &merges, is_monotonic(&merges, 256 + merges.len())));
+            assert!(map.has_byte_shield);
+            let rank = rank_map(&merges);
+            let sing: [u32; 256] = sing.map(|t| t as u32);
+            for i in 0..400 {
+                let len = 1 + i % MAX_SMALL;
+                let k = 1 + (lcg(&mut seed) as usize) % 16;
+                let bytes: Vec<u8> = (0..len).map(|_| (lcg(&mut seed) as usize % k) as u8).collect();
+                let seq: Vec<u32> = bytes.iter().map(|&b| sing[b as usize]).collect();
+                let mut got = Vec::new();
+                merge_bytes_into(&bytes, &sing, &map, &mut got);
+                assert_eq!(got, canonical_ranked(&seq, &rank), "trial {trial} bytes {bytes:?}");
+            }
+        }
+    }
+
+    /// Sixteen words at a time against the canonical merge: vocabularies in
+    /// creation order and shuffled, words of all lengths, unused lanes,
+    /// groups that are not all there.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lockstep_exact_fuzz() {
+        use x16::{Grid, Words, GROUPS, LANES};
+        let mut seed = 0x1616_1616u64;
+        let mut g = Grid::new();
+        for trial in 0..60 {
+            let (sing, merges) = random_vocab(&mut seed, 900 + trial * 60, trial % 2 == 1);
+            let mut map = MergeMap::new(&merges);
+            assert!(map.init_byte_tables(&sing, &merges, is_monotonic(&merges, 256 + merges.len())));
+            let sing: [u32; 256] = sing.map(|t| t as u32);
+            let Some(bt) = map.x16_tables(&sing) else {
+                assert!(!std::is_x86_feature_detected!("avx512vbmi"), "no tables for the kernel");
+                return;
+            };
+            let rank = rank_map(&merges);
+            for batch in 0..40 {
+                let groups = 1 + batch % GROUPS;
+                let mut w = Words { text: [[[0; 2]; LANES * GROUPS]; 2], len: [0; LANES * GROUPS] };
+                let mut words = Vec::new();
+                for i in 0..groups * LANES {
+                    let k = 1 + (lcg(&mut seed) as usize) % 16;
+                    let len = if lcg(&mut seed) % 9 == 0 { 0 } else { 1 + (lcg(&mut seed) as usize) % 31 };
+                    // what follows a word does not matter
+                    let all: [u8; 32] = std::array::from_fn(|_| (lcg(&mut seed) as usize % k) as u8);
+                    for half in 0..2 {
+                        for q in 0..2 {
+                            w.text[half][i][q] = u64::from_le_bytes(all[16 * half + 8 * q..][..8].try_into().unwrap());
+                        }
+                    }
+                    w.len[i] = len as u8;
+                    words.push(all[..len].to_vec());
+                }
+                // SAFETY: `x16_tables` found the features
+                unsafe { map.merge_x16(&bt, &w, groups, &mut g) };
+                for (i, word) in words.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+                    let seq: Vec<u32> = word.iter().map(|&b| sing[b as usize]).collect();
+                    let mut out = [0u32; 32];
+                    let n = g.take(i, &mut out) as usize;
+                    assert_eq!(out[..n], canonical_ranked(&seq, &rank), "trial {trial} batch {batch} word {i} {word:?}");
+                }
+            }
+        }
+    }
+
     /// Streaming on a long repetitive run is O(n) and correct.
     #[test]
     fn streaming_long_run() {
@@ -3525,6 +3896,656 @@ mod tests {
                 let a = (lcg(&mut seed) as u32) % 95_000;
                 let b = (lcg(&mut seed) as u32) % 95_000;
                 assert_eq!(par.lookup_rank(a, b), ser.lookup_rank(a, b), "neg remap={remap}");
+            }
+        }
+    }
+
+    /// Every configuration of the small kernel (`merge_small_ll_body!`): the
+    /// single or two-pass pair lookup, early bucket prefetch and the bitmask
+    /// gather on or off (all off = the previous version), plus the production
+    /// instantiation and `merge_canonical`.
+    fn small_kernel_all_paths(seq: &[u32], map: &MergeMap, want: &[u32], what: &str) {
+        for mode in 0..3usize {
+            for pf in [false, true] {
+                for ag in [false, true] {
+                    let mut v = seq.to_vec();
+                    unsafe { merge_small_ll_knobs(&mut v, map, mode, pf, ag) };
+                    assert_eq!(v, want, "{what}: small kernel mode {mode} pf {pf} ag {ag} differs\nseq={seq:?}");
+                }
+            }
+        }
+        let mut v = seq.to_vec();
+        merge_small_canonical(&mut v, map);
+        assert_eq!(v, want, "{what}: merge_small_canonical differs\nseq={seq:?}");
+        let mut v = seq.to_vec();
+        merge_canonical(&mut v, map, &mut CanonScratch::default());
+        assert_eq!(v, want, "{what}: merge_canonical differs\nseq={seq:?}");
+        small_kernel_x86_tiers(seq, map, want, what);
+    }
+
+    /// On x86_64, every small-kernel tier the CPU supports (the production
+    /// dispatch runs only the best one).
+    #[allow(unused_variables)]
+    fn small_kernel_x86_tiers(seq: &[u32], map: &MergeMap, want: &[u32], what: &str) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let has = |f: &str| match f {
+                "bmi1" => std::is_x86_feature_detected!("bmi1"),
+                "avx2" => std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi2"),
+                _ => std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("bmi2"),
+            };
+            let tiers: [(&str, bool, unsafe fn(&mut Vec<u32>, &MergeMap)); 4] = [
+                ("default", true, merge_small_ll_default),
+                ("bmi1", has("bmi1"), merge_small_ll_bmi1),
+                ("avx2", has("bmi1") && has("avx2"), merge_small_ll_avx2),
+                ("avx512", has("bmi1") && has("avx512"), merge_small_ll_avx512),
+            ];
+            for (name, ok, f) in tiers {
+                if ok {
+                    let mut v = seq.to_vec();
+                    unsafe { f(&mut v, map) };
+                    assert_eq!(v, want, "{what}: x86 {name} tier differs\nseq={seq:?}");
+                }
+            }
+        }
+    }
+
+    /// Whether the production small kernel looks `seq`'s pairs up in two passes.
+    fn takes_two_pass(seq: &[u32], map: &MergeMap) -> bool {
+        let n = seq.len();
+        let (mut or_did, mut sparse, mut gated) = (0u32, 0usize, 0usize);
+        for (i, &x) in seq.iter().enumerate() {
+            let d = map.dense_slot(x);
+            or_did |= d;
+            sparse += (d >= DENSE_N) as usize;
+            if i > 0 {
+                gated += ((map.lr_bits(seq[i - 1]) & 1) & (map.lr_bits(x) >> 1) == 0) as usize;
+            }
+        }
+        (4..=MAX_SMALL).contains(&n) && or_did >= DENSE_N && small_two_pass(n, sparse, gated)
+    }
+
+    /// Whether the small kernel at knob mode 1 (always two-pass) runs the
+    /// two-pass lookup on `seq`: every sequence of 4..=64 symbols that is not
+    /// all-dense.
+    fn mode1_two_pass(seq: &[u32], map: &MergeMap) -> bool {
+        (4..=MAX_SMALL).contains(&seq.len()) && seq.iter().any(|&x| map.dense_slot(x) >= DENSE_N)
+    }
+
+    /// Small-kernel sequences for a merge table: random, `[a, b, a, b, ..]`
+    /// repeats of merge pairs, `[x, x, ..]` runs (rank ties), and concatenated
+    /// merge parts (mostly positive pairs), at every length 2..=64.
+    fn small_kernel_seqs(seed: &mut u64, alphabet: &[u32], merges: &[(u32, u32, u32)], per_len: usize) -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        for n in 2..=MAX_SMALL {
+            let reps = if n == 4 || n == MAX_SMALL { 4 * per_len } else { per_len };
+            for k in 0..reps {
+                let seq: Vec<u32> = match k % 4 {
+                    0 => (0..n).map(|_| alphabet[(lcg(seed) as usize) % alphabet.len()]).collect(),
+                    1 => {
+                        let (a, b, _) = merges[(lcg(seed) as usize) % merges.len()];
+                        (0..n).map(|i| if i % 2 == 0 { a } else { b }).collect()
+                    }
+                    2 => {
+                        let (a, _, _) = merges[(lcg(seed) as usize) % merges.len()];
+                        vec![a; n]
+                    }
+                    _ => {
+                        let mut v = Vec::with_capacity(n + 1);
+                        while v.len() < n {
+                            let (a, b, _) = merges[(lcg(seed) as usize) % merges.len()];
+                            v.push(a);
+                            v.push(b);
+                        }
+                        v.truncate(n);
+                        v
+                    }
+                };
+                out.push(seq);
+            }
+        }
+        out
+    }
+
+    /// The small kernel's two-pass path is only taken by chunks with symbols
+    /// outside `dense` (ids >= DENSE_N), which the tables above never produce.
+    /// Random tables whose ids straddle DENSE_N (dense, sparse and mixed
+    /// chunks; monotonic and rank-inverted), checked in every kernel
+    /// configuration against brute-force canonical BPE.
+    #[test]
+    fn small_kernel_sparse_ids_match_canonical() {
+        let mut seed = 0x5EED_0F_5BA75Eu64;
+        let (mut n_seq, mut n_two, mut n_any) = (0usize, 0usize, 0usize);
+        for round in 0..60 {
+            // ids from a window that straddles DENSE_N, in shuffled order
+            let lo = [0u32, 512, 900, 1000, 2000][round % 5];
+            let span = 64 + (lcg(&mut seed) % 2500) as u32;
+            let mut ids: Vec<u32> = (lo..lo + span).collect();
+            for i in (1..ids.len()).rev() {
+                ids.swap(i, (lcg(&mut seed) as usize) % (i + 1));
+            }
+            ids.retain(|&x| x != 0);
+            let nbase = 4 + (lcg(&mut seed) as usize) % 60.min(ids.len() / 2);
+            let base: Vec<u32> = ids[..nbase].to_vec();
+            let mut pool = ids[nbase..].iter().copied();
+            let mut live = base.clone();
+            // (0, 0) merges at rank 0, so `dense[0]` (the two-pass path's
+            // stand-in entry for sparse pairs) holds a real rank.
+            let mut merges: Vec<(u32, u32, u32)> = vec![(0, 0, pool.next().unwrap())];
+            live.push(0);
+            let mut seen: HashSet<(u32, u32)> = [(0, 0)].into_iter().collect();
+            let nmerges = 20 + (lcg(&mut seed) as usize) % 400;
+            while merges.len() < nmerges {
+                let a = live[(lcg(&mut seed) as usize) % live.len()];
+                let b = live[(lcg(&mut seed) as usize) % live.len()];
+                if !seen.insert((a, b)) {
+                    continue;
+                }
+                let Some(t) = pool.next() else { break };
+                merges.push((a, b, t));
+                live.push(t);
+            }
+            let map = MergeMap::new(&merges);
+            assert!(!map.buckets.is_empty());
+            for seq in small_kernel_seqs(&mut seed, &live, &merges, 3) {
+                let want = canonical(&seq, &merges);
+                small_kernel_all_paths(&seq, &map, &want, "sparse-id table");
+                n_two += takes_two_pass(&seq, &map) as usize;
+                n_any += mode1_two_pass(&seq, &map) as usize;
+                n_seq += 1;
+            }
+        }
+        eprintln!("sparse-id tables: {n_seq} sequences, two-pass lookup in {n_two} (production rule), {n_any} (mode 1)");
+        assert!(n_two > 1000, "two-pass lookup taken by only {n_two} sequences");
+    }
+
+    /// Dense pairs with rank >= DENSE_OVERFLOW live in the buckets (`dense` holds
+    /// the DENSE_OVERFLOW marker); mix them into sparse chunks so the two-pass
+    /// path's overflow decode runs.
+    #[test]
+    fn small_kernel_dense_overflow_match_canonical() {
+        let mut seed = 0x0DE5_E0F1u64;
+        let mut merges: Vec<(u32, u32, u32)> = vec![(0, 0, 299_999)];
+        // 70_000 filler merges among sparse ids, then merges between dense ids.
+        let mut next_id = 300_000u32;
+        let sparse: Vec<u32> = (5_000..5_400).collect();
+        let mut seen: HashSet<(u32, u32)> = HashSet::new();
+        while merges.len() < 70_000 {
+            let a = sparse[(lcg(&mut seed) as usize) % sparse.len()];
+            let b = sparse[(lcg(&mut seed) as usize) % sparse.len()];
+            if seen.insert((a, b)) {
+                merges.push((a, b, next_id));
+                next_id += 1;
+            }
+        }
+        let dense_ids: Vec<u32> = (10..40).collect();
+        let mut late: Vec<(u32, u32, u32)> = Vec::new();
+        for &a in &dense_ids {
+            for &b in &dense_ids {
+                if (a + b) % 3 == 0 {
+                    late.push((a, b, 100 + a * 64 + b));
+                }
+            }
+        }
+        // a few sparse-dense merges too, so mixed pairs merge
+        for (i, &a) in dense_ids.iter().enumerate() {
+            late.push((a, sparse[i], next_id));
+            next_id += 1;
+            late.push((sparse[i + 50], a, next_id));
+            next_id += 1;
+        }
+        merges.extend(late.iter().copied());
+        let mut alpha: Vec<u32> = dense_ids.clone();
+        alpha.extend_from_slice(&sparse[..80]);
+        alpha.push(0);
+        // targets that never merge further: sparse under either slot mapping
+        alpha.extend(300_000..300_012);
+        let rank = rank_map(&merges);
+        for remap in [false, true] {
+            let map = MergeMap::new_with_opts(&merges, false, remap);
+            assert!(map.has_dense_overflow && map.use_dense_remap == remap);
+            let mut seqs = small_kernel_seqs(&mut seed, &alpha, &late, 16);
+            // mostly never-merging sparse symbols with late (overflow-rank) merge
+            // pairs in between: the production rule takes the two-pass lookup
+            // and its overflow decode runs
+            for _ in 0..2000 {
+                let n = 4 + (lcg(&mut seed) as usize) % (MAX_SMALL - 3);
+                let mut v = Vec::with_capacity(n + 1);
+                while v.len() < n {
+                    if lcg(&mut seed) % 3 == 0 {
+                        let (a, b, _) = late[(lcg(&mut seed) as usize) % late.len()];
+                        v.extend([a, b]);
+                    } else {
+                        v.extend([300_000 + (lcg(&mut seed) % 12) as u32, 300_000 + (lcg(&mut seed) % 12) as u32]);
+                    }
+                }
+                v.truncate(n);
+                seqs.push(v);
+            }
+            let (mut n_seq, mut n_two, mut n_any) = (0usize, 0usize, 0usize);
+            for seq in seqs {
+                let want = canonical_ranked(&seq, &rank);
+                small_kernel_all_paths(&seq, &map, &want, "dense-overflow table");
+                n_two += takes_two_pass(&seq, &map) as usize;
+                n_any += mode1_two_pass(&seq, &map) as usize;
+                n_seq += 1;
+            }
+            eprintln!("dense-overflow table, remap {remap}: {n_seq} sequences, two-pass lookup in {n_two} (production rule), {n_any} (mode 1)");
+            assert!(n_two > 1000, "remap {remap}: two-pass lookup taken by only {n_two} sequences");
+        }
+    }
+
+    /// Dense remapping (`use_dense_remap`: byte_fallback vocabs with non-linear
+    /// targets), where `dense` slots go to the 1024 highest-degree tokens
+    /// whatever their ids: tables with several thousand live tokens, so chunks
+    /// mix remapped-dense and sparse symbols.
+    #[test]
+    fn small_kernel_dense_remap_match_canonical() {
+        let mut seed = 0x4E3A_9D11u64;
+        let (mut n_seq, mut n_two, mut n_any) = (0usize, 0usize, 0usize);
+        for round in 0..4 {
+            let mut ids: Vec<u32> = (1..60_000).collect();
+            for i in (1..ids.len()).rev() {
+                ids.swap(i, (lcg(&mut seed) as usize) % (i + 1));
+            }
+            let nbase = 1200 + 300 * round;
+            let mut live: Vec<u32> = ids[..nbase].to_vec();
+            let mut pool = ids[nbase..].iter().copied();
+            let mut merges: Vec<(u32, u32, u32)> = Vec::new();
+            let mut seen: HashSet<(u32, u32)> = HashSet::new();
+            // self merges of the first base tokens (tie runs), then random pairs
+            for &a in &live[..400] {
+                seen.insert((a, a));
+                merges.push((a, a, pool.next().unwrap()));
+            }
+            live.extend(merges.iter().map(|m| m.2));
+            while merges.len() < 7000 {
+                let a = live[(lcg(&mut seed) as usize) % live.len()];
+                let b = live[(lcg(&mut seed) as usize) % live.len()];
+                if seen.insert((a, b)) {
+                    let t = pool.next().unwrap();
+                    merges.push((a, b, t));
+                    live.push(t);
+                }
+            }
+            let map = MergeMap::new_with_opts(&merges, false, true);
+            assert!(map.use_dense_remap && !map.buckets.is_empty());
+            let rank = rank_map(&merges);
+            for seq in small_kernel_seqs(&mut seed, &live, &merges, 6) {
+                let want = canonical_ranked(&seq, &rank);
+                small_kernel_all_paths(&seq, &map, &want, "dense-remap table");
+                n_two += takes_two_pass(&seq, &map) as usize;
+                n_any += mode1_two_pass(&seq, &map) as usize;
+                n_seq += 1;
+            }
+        }
+        eprintln!("dense-remap tables: {n_seq} sequences, two-pass lookup in {n_two} (production rule), {n_any} (mode 1)");
+        assert!(n_two > 100, "two-pass lookup taken by only {n_two} sequences");
+    }
+
+    /// Real tokenizers (`TUETOKEN_TOKENIZERS=a.json,b.json`) against brute-force
+    /// canonical BPE over their own merge list, in every small-kernel
+    /// configuration: every merge pair as `[a, b]`, `[a, b, a, b]` and a 64-long
+    /// `a b` repeat, a 2..=64 run of `a` for every merge `(a, a)` (rank ties),
+    /// every single byte, every byte pair, and random sparse-id sequences.
+    #[test]
+    fn small_kernel_real_tables_exact() {
+        let Ok(paths) = std::env::var("TUETOKEN_TOKENIZERS") else {
+            eprintln!("small_kernel_real_tables_exact: TUETOKEN_TOKENIZERS not set, skipping");
+            return;
+        };
+        for path in paths.split(',') {
+            let t = crate::Tokenizer::new(path).unwrap();
+            let map = &t.map;
+            if map.buckets.is_empty() {
+                eprintln!("{path}: skipped (no packed merge table)");
+                continue;
+            }
+            let merges = &t.raw_merges;
+            let rank: std::collections::HashMap<(u32, u32), (u32, u32)> =
+                merges.iter().enumerate().map(|(i, &(a, b, tg))| ((a, b), (i as u32, tg))).collect();
+            let brute = |seq: &[u32]| -> Vec<u32> {
+                let mut v = seq.to_vec();
+                loop {
+                    let mut best = (u32::MAX, usize::MAX);
+                    for i in 0..v.len().saturating_sub(1) {
+                        if let Some(&(r, _)) = rank.get(&(v[i], v[i + 1])) {
+                            if r < best.0 {
+                                best = (r, i);
+                            }
+                        }
+                    }
+                    if best.1 == usize::MAX {
+                        return v;
+                    }
+                    v[best.1] = rank[&(v[best.1], v[best.1 + 1])].1;
+                    v.remove(best.1 + 1);
+                }
+            };
+            let mut n_seq = 0usize;
+            let mut check = |seq: &[u32], what: &str| {
+                if seq.len() >= 2 {
+                    small_kernel_all_paths(seq, map, &brute(seq), what);
+                    n_seq += 1;
+                }
+            };
+            for &(a, b, _) in merges.iter() {
+                check(&[a, b], "pair");
+                check(&[a, b, a, b], "pair x2");
+                if a == b {
+                    for n in [3usize, 4, 5, 7, 8, 15, 16, 31, 33, 63, 64] {
+                        check(&vec![a; n], "tie run");
+                    }
+                }
+            }
+            for &(a, b, _) in merges.iter().step_by(97) {
+                let v: Vec<u32> = (0..MAX_SMALL).map(|i| if i % 2 == 0 { a } else { b }).collect();
+                check(&v, "pair x32");
+            }
+            let byte_ids: Vec<u32> = (0..256).filter(|&b| t.singleton[b] >= 0).map(|b| t.singleton_u32[b]).collect();
+            for &x in &byte_ids {
+                let mut v = vec![x];
+                merge_canonical(&mut v, map, &mut CanonScratch::default()); // n = 1: untouched
+                assert_eq!(v, [x]);
+                for &y in &byte_ids {
+                    check(&[x, y], "byte pair");
+                }
+            }
+            let vocab = map.vocab_n as u32;
+            let mut seed = 0xA11_5EED ^ vocab as u64;
+            for _ in 0..20_000 {
+                let n = 4 + (lcg(&mut seed) as usize) % (MAX_SMALL - 3);
+                let v: Vec<u32> = (0..n).map(|_| DENSE_N + (lcg(&mut seed) as u32) % (vocab - DENSE_N)).collect();
+                check(&v, "random sparse");
+            }
+            // Random strings: uniform random bytes (1..=64), random ASCII, and
+            // random 1..=64-character text from mixed scripts (folds to <= 64
+            // symbols). Each as byte singletons and folded through every kernel
+            // configuration vs brute force (small kernel up to 64 symbols,
+            // `merge_canonical` above), and through the miss path
+            // (`process_chunk_impl`, fold + merge) at the previous version vs the
+            // current one.
+            let fold = t.char_fold.get_or_init(|| t.build_char_fold()).as_ref();
+            let mut s = crate::Scratch::default();
+            let mut cs = CanonScratch::default();
+            const SCRIPTS: [(u32, u32); 8] = [
+                (0x20, 0x7F),
+                (0xA0, 0x24F),
+                (0x370, 0x3FF),
+                (0x400, 0x4FF),
+                (0x600, 0x6FF),
+                (0x3040, 0x30FF),
+                (0x4E00, 0x9FFF),
+                (0xAC00, 0xD7A3),
+            ];
+            let (mut n_str, mut n_two, mut n_any) = (0usize, 0usize, 0usize);
+            for k in 0..30_000 {
+                let len = 1 + (lcg(&mut seed) as usize) % MAX_SMALL;
+                let text: Vec<u8> = match k % 3 {
+                    0 => (0..len).map(|_| lcg(&mut seed) as u8).collect(),
+                    1 => (0..len).map(|_| b' ' + (lcg(&mut seed) % 95) as u8).collect(),
+                    _ => {
+                        let mut st = String::new();
+                        let mix = 1 + (lcg(&mut seed) as usize) % 3;
+                        let pick: Vec<(u32, u32)> =
+                            (0..mix).map(|_| SCRIPTS[(lcg(&mut seed) as usize) % SCRIPTS.len()]).collect();
+                        while st.chars().count() < len {
+                            let (lo, hi) = pick[(lcg(&mut seed) as usize) % pick.len()];
+                            if let Some(ch) = char::from_u32(lo + (lcg(&mut seed) as u32) % (hi - lo + 1)) {
+                                st.push(ch);
+                            }
+                        }
+                        st.into_bytes()
+                    }
+                };
+                let mut forms: Vec<Vec<u32>> = Vec::with_capacity(2);
+                if text.iter().all(|&b| t.singleton[b as usize] >= 0) {
+                    forms.push(text.iter().map(|&b| t.singleton_u32[b as usize]).collect());
+                }
+                if let Some(f) = fold {
+                    if crate::has_non_ascii(&text) && crate::fold_chunk_into(&text, f, &t.singleton, &mut s.chunk) > 0 {
+                        forms.push(s.chunk.clone());
+                    }
+                }
+                for seq in &forms {
+                    if seq.len() <= MAX_SMALL {
+                        check(seq, "random string");
+                        n_two += takes_two_pass(seq, map) as usize;
+                        n_any += mode1_two_pass(seq, map) as usize;
+                    } else {
+                        let mut v = seq.clone();
+                        merge_canonical(&mut v, map, &mut cs);
+                        assert_eq!(v, brute(seq), "{path}: merge_canonical on random string {text:?}");
+                    }
+                }
+                SMALL_KNOBS.with(|c| c.set(SMALL_KNOBS_PREVIOUS));
+                s.out.clear();
+                t.process_chunk_impl::<true>(&text, &mut s, crate::Merge::Auto);
+                let prev = s.out.clone();
+                SMALL_KNOBS.with(|c| c.set(usize::MAX));
+                s.out.clear();
+                t.process_chunk_impl::<true>(&text, &mut s, crate::Merge::Auto);
+                assert_eq!(s.out, prev, "{path}: miss path differs from the previous version on {text:?}");
+                n_str += 1;
+            }
+            eprintln!(
+                "{path}: {n_seq} sequences x 14 kernel configurations match brute-force BPE \
+                 (of the random strings' sequences, {n_two} take the two-pass lookup, {n_any} at mode 1); \
+                 {n_str} random strings through the miss path match the previous version"
+            );
+        }
+    }
+
+    /// Every distinct pre-token chunk of every corpus (`TUETOKEN_CORPORA=a.txt,..`,
+    /// whole files) for every tokenizer in `TUETOKEN_TOKENIZERS`: the folded and
+    /// the byte-singleton symbol sequence of each chunk through every
+    /// small-kernel configuration vs the heap merger (which shares no code with
+    /// the small kernel; itself checked against brute force over the merge list
+    /// up to 256 symbols), and the production miss path (`process_chunk_impl`)
+    /// with the small kernel at the previous version vs the current one.
+    #[test]
+    fn small_kernel_corpus_chunks_exact() {
+        let (Ok(paths), Ok(corpora)) = (std::env::var("TUETOKEN_TOKENIZERS"), std::env::var("TUETOKEN_CORPORA")) else {
+            eprintln!("small_kernel_corpus_chunks_exact: TUETOKEN_TOKENIZERS / TUETOKEN_CORPORA not set, skipping");
+            return;
+        };
+        for path in paths.split(',') {
+            let t = crate::Tokenizer::new(path).unwrap();
+            let fold = t.char_fold.get_or_init(|| t.build_char_fold()).as_ref();
+            let mut s = crate::Scratch::default();
+            let mut cs = CanonScratch::default();
+            let rank: std::collections::HashMap<(u32, u32), (u32, u32)> =
+                t.raw_merges.iter().enumerate().map(|(i, &(a, b, tg))| ((a, b), (i as u32, tg))).collect();
+            let brute = |seq: &[u32]| -> Vec<u32> {
+                let mut v = seq.to_vec();
+                loop {
+                    let mut best = (u32::MAX, usize::MAX);
+                    for i in 0..v.len().saturating_sub(1) {
+                        if let Some(&(r, _)) = rank.get(&(v[i], v[i + 1])) {
+                            if r < best.0 {
+                                best = (r, i);
+                            }
+                        }
+                    }
+                    if best.1 == usize::MAX {
+                        return v;
+                    }
+                    v[best.1] = rank[&(v[best.1], v[best.1 + 1])].1;
+                    v.remove(best.1 + 1);
+                }
+            };
+            for cp in corpora.split(',') {
+                let text = std::fs::read(cp).unwrap();
+                let mut seen: HashSet<&[u8]> = HashSet::new();
+                let (mut nchunk, mut nseq, mut nsparse, mut ntwo, mut nany) = (0usize, 0usize, 0usize, 0usize, 0usize);
+                let mut pos = 0usize;
+                while pos < text.len() {
+                    let end = crate::pretok::next_chunk_end(t.kind, &text, pos);
+                    let c = &text[pos..end];
+                    pos = end;
+                    if !seen.insert(c) {
+                        continue;
+                    }
+                    nchunk += 1;
+                    let mut forms: Vec<Vec<u32>> = Vec::with_capacity(2);
+                    if let Some(f) = fold {
+                        if crate::has_non_ascii(c) && crate::fold_chunk_into(c, f, &t.singleton, &mut s.chunk) > 0 {
+                            forms.push(s.chunk.clone());
+                        }
+                    }
+                    if c.iter().all(|&b| t.singleton[b as usize] >= 0) {
+                        forms.push(c.iter().map(|&b| t.singleton_u32[b as usize]).collect());
+                    }
+                    for seq in &forms {
+                        let mut want = seq.clone();
+                        merge_canonical_heap(&mut want, &t.map, &mut cs);
+                        if seq.len() <= 4 * MAX_SMALL {
+                            assert_eq!(want, brute(seq), "{path} {cp}: heap merger vs brute force on {:?}", String::from_utf8_lossy(c));
+                        }
+                        if (2..=MAX_SMALL).contains(&seq.len()) && !t.map.buckets.is_empty() {
+                            for mode in 0..3usize {
+                                for pf in [false, true] {
+                                    for ag in [false, true] {
+                                        let mut v = seq.clone();
+                                        unsafe { merge_small_ll_knobs(&mut v, &t.map, mode, pf, ag) };
+                                        assert_eq!(v, want, "{path} {cp}: mode {mode} pf {pf} ag {ag} on {:?}", String::from_utf8_lossy(c));
+                                    }
+                                }
+                            }
+                            small_kernel_x86_tiers(seq, &t.map, &want, &format!("{path} {cp}"));
+                            nseq += 1;
+                            nsparse += seq.iter().any(|&x| t.map.dense_slot(x) >= DENSE_N) as usize;
+                            ntwo += takes_two_pass(seq, &t.map) as usize;
+                            nany += mode1_two_pass(seq, &t.map) as usize;
+                        }
+                        let mut v = seq.clone();
+                        merge_canonical(&mut v, &t.map, &mut cs);
+                        assert_eq!(v, want, "{path} {cp}: merge_canonical on {:?}", String::from_utf8_lossy(c));
+                    }
+                    SMALL_KNOBS.with(|k| k.set(SMALL_KNOBS_PREVIOUS));
+                    s.out.clear();
+                    t.process_chunk_impl::<true>(c, &mut s, crate::Merge::Auto);
+                    let prev = s.out.clone();
+                    SMALL_KNOBS.with(|k| k.set(usize::MAX));
+                    s.out.clear();
+                    t.process_chunk_impl::<true>(c, &mut s, crate::Merge::Auto);
+                    assert_eq!(s.out, prev, "{path} {cp}: miss path differs from the previous version on {:?}", String::from_utf8_lossy(c));
+                }
+                eprintln!(
+                    "{path} {cp}: {nchunk} distinct chunks, {nseq} small-kernel sequences ({nsparse} with sparse ids; \
+                     two-pass lookup in {ntwo}, {nany} at mode 1) x 12 configurations exact; miss path matches the previous version"
+                );
+            }
+        }
+    }
+
+    /// In-process A/B of the small kernel, previous version vs current, on the
+    /// cold path (`TUETOKEN_TOKENIZERS`, `TUETOKEN_CORPORA`, first `COLD_AB_MB`
+    /// MB of each corpus, `COLD_AB_REPS` rounds):
+    /// - miss path: `process_chunk_impl` (fold + merge + emit) over every
+    ///   distinct chunk that misses the load-time chunk table, fold table built;
+    /// - end to end: a fresh tokenizer encodes the text once (every cache miss
+    ///   goes through the miss path, the fold is built lazily as in production).
+    /// Each round runs A B B A (or B A A B), so it also yields an A/A ratio;
+    /// reported: min time per item and the median of the per-round speedups.
+    /// Both arms go through the test-only knob instantiation, so the A arm is
+    /// the previous version's algorithm with the current kernel's setup
+    /// counters, not the previous build: a quick relative check; compare
+    /// against a build of the previous version for before/after numbers.
+    /// `cargo test --release --lib cold_ab -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cold_ab() {
+        let (Ok(paths), Ok(corpora)) = (std::env::var("TUETOKEN_TOKENIZERS"), std::env::var("TUETOKEN_CORPORA")) else {
+            eprintln!("cold_ab: set TUETOKEN_TOKENIZERS and TUETOKEN_CORPORA");
+            return;
+        };
+        let mb: usize = std::env::var("COLD_AB_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let reps: usize = std::env::var("COLD_AB_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+        let (prev, cur) = (SMALL_KNOBS_PREVIOUS, SMALL_KNOBS_CURRENT);
+        // rows of [a1, b1, b2, a2] seconds -> (min a, min b, median a/b - 1, median a1/a2 - 1)
+        let summarize = |rows: &[[f64; 4]]| {
+            let med = |mut v: Vec<f64>| {
+                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                v[v.len() / 2] - 1.0
+            };
+            let mina = rows.iter().map(|r| r[0].min(r[3])).fold(f64::MAX, f64::min);
+            let minb = rows.iter().map(|r| r[1].min(r[2])).fold(f64::MAX, f64::min);
+            (mina, minb, med(rows.iter().map(|r| (r[0] + r[3]) / (r[1] + r[2])).collect()), med(rows.iter().map(|r| r[0] / r[3]).collect()))
+        };
+        let abba = |run: &mut dyn FnMut(usize) -> f64| -> Vec<[f64; 4]> {
+            (0..reps)
+                .map(|rep| {
+                    if rep % 2 == 0 {
+                        let (a1, b1, b2, a2) = (run(prev), run(cur), run(cur), run(prev));
+                        [a1, b1, b2, a2]
+                    } else {
+                        let (b1, a1, a2, b2) = (run(cur), run(prev), run(prev), run(cur));
+                        [a1, b1, b2, a2]
+                    }
+                })
+                .collect()
+        };
+        for path in paths.split(',') {
+            let tn = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            let t = crate::Tokenizer::new(path).unwrap();
+            let _ = t.char_fold.get_or_init(|| t.build_char_fold());
+            for cp in corpora.split(',') {
+                let all = std::fs::read(cp).unwrap();
+                let mut end = (mb << 20).min(all.len());
+                while end < all.len() && (all[end] & 0xC0) == 0x80 {
+                    end += 1;
+                }
+                let text = &all[..end];
+                let mut seen: HashSet<&[u8]> = HashSet::new();
+                let mut chunks: Vec<&[u8]> = Vec::new();
+                let mut pos = 0usize;
+                while pos < text.len() {
+                    let e = crate::pretok::next_chunk_end(t.kind, text, pos);
+                    let c = &text[pos..e];
+                    pos = e;
+                    if c.len() <= crate::chunk_table::MAX_KEY {
+                        let (lo, hi) = crate::chunk_table::pack(c);
+                        if t.chunk_table.get(lo, hi).is_some() {
+                            continue;
+                        }
+                    }
+                    if seen.insert(c) {
+                        chunks.push(c);
+                    }
+                }
+                let mut s = crate::Scratch::default();
+                let rows = abba(&mut |k| {
+                    SMALL_KNOBS.with(|c| c.set(k));
+                    let t0 = std::time::Instant::now();
+                    for c in &chunks {
+                        s.out.clear();
+                        t.process_chunk_impl::<true>(c, &mut s, crate::Merge::Auto);
+                        std::hint::black_box(&s.out);
+                    }
+                    t0.elapsed().as_secs_f64()
+                });
+                let (ma, mbt, sp, aa) = summarize(&rows);
+                let nc = chunks.len() as f64;
+                let rows_e2e = abba(&mut |k| {
+                    let t = crate::Tokenizer::new(path).unwrap();
+                    let mut s = crate::Scratch::default();
+                    s.dyn_cache.claim(t.uid);
+                    SMALL_KNOBS.with(|c| c.set(k));
+                    let t0 = std::time::Instant::now();
+                    t.encode_range(text, 0, text.len(), &mut s);
+                    let e = t0.elapsed().as_secs_f64();
+                    std::hint::black_box(&s.out);
+                    e
+                });
+                SMALL_KNOBS.with(|c| c.set(usize::MAX));
+                let (ea, eb, esp, eaa) = summarize(&rows_e2e);
+                let name = std::path::Path::new(cp).file_name().unwrap().to_string_lossy().into_owned();
+                let mbs = |x: f64| text.len() as f64 / x / 1e6;
+                println!(
+                    "{tn:12} {name:7} miss path ({} chunks): {:6.1} -> {:6.1} ns/chunk, {:+5.1}% (A/A {:+4.1}%) | cold e2e: {:6.1} -> {:6.1} MB/s, {:+5.1}% (A/A {:+4.1}%)",
+                    chunks.len(), ma * 1e9 / nc, mbt * 1e9 / nc, sp * 100.0, aa * 100.0, mbs(ea), mbs(eb), esp * 100.0, eaa * 100.0
+                );
             }
         }
     }

@@ -329,6 +329,8 @@ fn camelcase(b: &[u8], start: usize, contractions: bool, max_digits: u32) -> usi
         if prefix_end < n {
             let (cls2, cl2) = classify_fine_at(b, prefix_end);
             if is_upper_like(cls2) {
+                // `cl_end`: end of the last caseless letter (or mark) so far.
+                let mut cl_end = if cls2 == b'U' { 0 } else { prefix_end + cl2 };
                 let mut pos = prefix_end + cl2;
                 while pos < n {
                     let (k, l) = classify_fine_at(b, pos);
@@ -336,13 +338,23 @@ fn camelcase(b: &[u8], start: usize, contractions: bool, max_digits: u32) -> usi
                         break;
                     }
                     pos += l;
-                }
-                while pos < n {
-                    let (k, l) = classify_fine_at(b, pos);
-                    if !is_lower_like(k) {
-                        break;
+                    if k != b'U' {
+                        cl_end = pos;
                     }
-                    pos += l;
+                }
+                if pos < n && classify_fine_at(b, pos).0 == b'l' {
+                    while pos < n {
+                        let (k, l) = classify_fine_at(b, pos);
+                        if !is_lower_like(k) {
+                            break;
+                        }
+                        pos += l;
+                    }
+                } else if cl_end != 0 && cl_end < pos {
+                    // No lowercase letter follows: the first alternative
+                    // backtracks to end at the last caseless letter, before
+                    // the trailing uppercase ones (`中文APP` -> `中文`, `APP`).
+                    return cl_end;
                 }
                 return contr(b, pos);
             } else if is_lower_like(cls2) {
@@ -764,6 +776,71 @@ mod tests {
         (0..n).map(|_| POOL[(lcg(seed) as usize) % POOL.len()]).collect()
     }
 
+    /// The exact regex each hand-written grammar implements (`None` for
+    /// `Word(true)`, a two-stage pipeline).
+    fn regex_for(k: Pretok) -> Option<String> {
+        let ws = r"\s*[\r\n]+|\s+(?!\S)|\s+";
+        let dig = |m: u32| match m {
+            0 => r"\p{N}+",
+            1 => r"\p{N}",
+            _ => r"\p{N}{1,3}",
+        };
+        match k {
+            Pretok::Word(false) => Some(r"'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+".into()),
+            Pretok::Word(true) => None,
+            Pretok::Generic { max_digits, marks, no_nl } => {
+                let (letters, sym) = if marks { (r"[\p{L}\p{M}]+", r"[^\s\p{L}\p{M}\p{N}]+") } else { (r"\p{L}+", r"[^\s\p{L}\p{N}]+") };
+                let nl = if no_nl { "" } else { r"[\r\n]*" };
+                Some(format!(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{{L}}\p{{N}}]?{letters}|{}| ?{sym}{nl}|{ws}", dig(max_digits)))
+            }
+            Pretok::CamelCase { contractions, max_digits } => {
+                let c = if contractions { r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?" } else { "" };
+                let (up, lo) = (r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]");
+                Some(format!(
+                    r"[^\r\n\p{{L}}\p{{N}}]?{up}*{lo}+{c}|[^\r\n\p{{L}}\p{{N}}]?{up}+{lo}*{c}|{}| ?[^\s\p{{L}}\p{{N}}]+[\r\n/]*|{ws}",
+                    dig(max_digits)
+                ))
+            }
+        }
+    }
+
+    /// Text where letters of every case class (upper, lower, titlecase,
+    /// caseless `Lo`/`Lm`, marks) meet each other, digits, spaces, symbols and
+    /// contractions.
+    fn case_class_text(seed: &mut u64) -> String {
+        const POOL: &[&str] = &[
+            "a", "b", "z", "B", "Q", "AB", "APP", "Ab", "aB", "ǅ", "ǈ", "Д", "д", "Ω", "ω", "É", "é", "ß",
+            "ا", "ب", "中", "文", "の", "ー", "ـ", "ª", "º", "ʰ", "ˇ", "々", "ㄱ", "\u{064E}", "\u{0651}",
+            "\u{0301}", "\u{0308}", "\u{20DD}", "\u{0903}", "'s", "'S", "'ll", "'", "1", "23", "٣", "１",
+            " ", "  ", "\n", "\r\n", "\t", "\u{3000}", ".", "!", "!!", "/", "-", "«", "、", "😀",
+        ];
+        let n = (lcg(seed) % 24) as usize;
+        (0..n).map(|_| POOL[(lcg(seed) as usize) % POOL.len()]).collect()
+    }
+
+    /// The serial grammars chunk exactly like the regexes they stand for.
+    #[test]
+    fn serial_chunks_equal_regex() {
+        let kinds: Vec<(Pretok, fancy_regex::Regex)> =
+            KINDS.iter().filter_map(|&k| Some((k, fancy_regex::Regex::new(&regex_for(k)?).unwrap()))).collect();
+        let mut seed = 4242u64;
+        for it in 0..40000 {
+            let t = if it % 2 == 0 { case_class_text(&mut seed) } else { random_text(&mut seed) };
+            let b = t.as_bytes();
+            for (k, re) in &kinds {
+                let want: Vec<&str> = re.find_iter(&t).map(|m| m.unwrap().as_str()).collect();
+                let mut got = Vec::new();
+                let mut pos = 0;
+                while pos < b.len() {
+                    let e = next_chunk_end(*k, b, pos);
+                    got.push(&t[pos..e]);
+                    pos = e;
+                }
+                assert_eq!(got, want, "kind={:?} text={t:?}", k_name(*k));
+            }
+        }
+    }
+
     /// Wherever the ASCII fast path answers, it must equal the Unicode path.
     #[test]
     fn fast_path_equals_unicode_path() {
@@ -848,13 +925,69 @@ mod tests {
         assert_eq!(crate::block_cut(&[49u16, 97, 0x301, 99], 1, 4), None);
     }
 
+    /// Cuts in text of any script, in UTF-8 and in Python's code units: the
+    /// scan of the whole text has a boundary there, and the text before it has
+    /// the same chunks on its own.
     #[test]
-    fn han_cuts_preserve_every_grammar() {
+    fn letter_cuts_preserve_every_grammar() {
+        let mut seed = 77u64;
+        let (mut all, mut spaces) = (0usize, 0usize);
+        for round in 0..6000 {
+            let word = ["слово и дело", "Ёж ÉTÉ", "مرحبا بك", "एक क्या", "한국 말", "日本 語、の", "Ǆa ǅb", "a\u{301}b é\u{301}", "ß's 'LL я", "𐐷 𐐷。", "א\u{5b0}ב ג\u{5b0}"][round % 11];
+            let t = format!("{}{}{}", random_text(&mut seed), word, random_text(&mut seed));
+            let b = t.as_bytes();
+            let find = |punct: bool| {
+                let (mut cuts, mut from) = (Vec::new(), 1);
+                while let Some(p) = crate::letter_cut(b, from, b.len(), punct) {
+                    cuts.push(p);
+                    from = p + 1;
+                }
+                cuts
+            };
+            let cuts = find(true);
+            assert!(!cuts.is_empty(), "{t:?}");
+            let only: Vec<usize> = cuts.iter().copied().filter(|&p| b[p] == b' ').collect();
+            assert_eq!(find(false), only, "{t:?}");
+            (all, spaces) = (all + cuts.len(), spaces + only.len());
+            // the code units have all of these, and those of plain ASCII
+            let wide: Vec<u32> = t.chars().map(u32::from).collect();
+            let at: Vec<usize> = t.char_indices().map(|(i, _)| i).chain([b.len()]).collect();
+            let (mut more, mut from) = (Vec::new(), 1);
+            while let Some(p) = crate::block_cut(&wide, from, wide.len()) {
+                more.push(at[p]);
+                from = p + 1;
+            }
+            // (one that has less than two characters behind it is not looked at)
+            assert!(cuts.iter().all(|p| more.contains(p) || at[at.len() - 3] <= *p), "{t:?} {cuts:?} {more:?}");
+            more.extend(&cuts);
+            more.sort_unstable();
+            for &k in &KINDS {
+                let mut pos = 0;
+                for &p in &more {
+                    while pos < p {
+                        let end = slow_chunk_end(k, b, pos);
+                        assert_eq!(end, slow_chunk_end(k, &b[..p], pos), "{} {t:?} {p}", k_name(k));
+                        pos = end;
+                    }
+                    assert_eq!(pos, p, "{} {t:?}", k_name(k));
+                }
+            }
+        }
+        assert!(all > 7_000 && spaces > 6_000, "{all} {spaces}");
+        // broken UTF-8 around a space, or a character that is no letter
+        for t in [&b"\xd0 \xd0\xb0b"[..], b"\xb0 \xd0\xb0b", b"\xd0\xb0 \xd0 b", b"\xd0\xb0  b.", b". \xd0\xb0b", b"\xff\xd0\xb0\xb0 abc"] {
+            assert_eq!(crate::letter_cut(t, 1, t.len(), true), None, "{t:?}");
+        }
+        assert_eq!(crate::letter_cut(b"\xd0\xb0 \xd0\xb0b", 1, 6, false), Some(2));
+    }
+
+    #[test]
+    fn wide_punctuation_cuts_preserve_every_grammar() {
         for punct in ['、', '。', '！', '，', '？'] {
             let text = format!(" foo'LL三{punct}字 123");
             let b = text.as_bytes();
             let cut = text.find(punct).unwrap();
-            assert_eq!(crate::han_cut(b, 1, b.len()), Some(cut));
+            assert_eq!(crate::letter_cut(b, 1, b.len(), true), Some(cut));
             let wide: Vec<u16> = text.encode_utf16().collect();
             let pos = wide.iter().position(|&x| x == punct as u16).unwrap();
             assert_eq!(crate::block_cut(&wide, 1, wide.len()), Some(pos));
@@ -870,9 +1003,9 @@ mod tests {
         }
         for t in ["。。", "字字", "字？"] {
             let expect = if t == "字？" { Some(3) } else { None };
-            assert_eq!(crate::han_cut(t.as_bytes(), 1, t.len()), expect);
+            assert_eq!(crate::letter_cut(t.as_bytes(), 1, t.len(), true), expect);
         }
-        assert_eq!(crate::han_cut(b"\xe4\xff\x80\xe3\x80\x82", 1, 6), None);
+        assert_eq!(crate::letter_cut(b"\xe4\xff\x80\xe3\x80\x82", 1, 6, true), None);
     }
 
     fn k_name(k: Pretok) -> String {
