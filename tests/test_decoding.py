@@ -9,7 +9,7 @@ import random
 
 import pytest
 
-pytest.importorskip("transformers")
+transformers = pytest.importorskip("transformers")
 import tokenizers
 from transformers import AutoTokenizer as HF
 
@@ -97,7 +97,8 @@ def test_decode(model):
     hf, tok = HF.from_pretrained(model), tuetoken.AutoTokenizer.from_pretrained(model)
     rows = [ids for ids in sequences(hf, 40, 1500) if ids]
     for skip in (False, True):
-        want = [hf.decode(ids, skip_special_tokens=skip) for ids in rows]
+        # (versions before 5.2 take out spaces if the tokenizer's config says so)
+        want = [hf.decode(ids, skip_special_tokens=skip, clean_up_tokenization_spaces=False) for ids in rows]
         assert [tok.decode(ids, skip_special_tokens=skip) for ids in rows] == want
         assert tok.batch_decode(rows, skip_special_tokens=skip) == want
         # the pieces of our own stream make up the same text if it is valid
@@ -108,6 +109,7 @@ def test_decode(model):
     print(f"{model}: {len(rows)} rows the same")
 
 
+@pytest.mark.skipif(int(transformers.__version__.split(".")[0]) < 5, reason="other names before transformers 5")
 def test_names_of_special_tokens():
     """The files of older models do not name their special tokens."""
     names = ["bos_token", "eos_token", "unk_token", "sep_token", "cls_token", "mask_token"]

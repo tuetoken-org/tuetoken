@@ -12,11 +12,9 @@ Also maps OpenAI model names to their encoding.
 import ast
 import base64
 import hashlib
-import json
 import os
-import urllib.error
-import urllib.request
-from pathlib import Path
+
+from ._files import converted, fetcher, find, key_of, read_config
 
 # Download timeout (seconds) for fetching .tiktoken rank files.
 _DOWNLOAD_TIMEOUT = float(os.environ.get("TUETOKEN_DOWNLOAD_TIMEOUT", "30"))
@@ -249,13 +247,16 @@ def _download(url):
     Returns the raw bytes. Raises RuntimeError on repeated failure or if the
     content hash does not match the pinned expected value.
     """
+    import http.client
+    import urllib.request  # (takes a while to import)
+
     expected = _EXPECTED_SHA256.get(url)
     last_err = None
     for attempt in range(_DOWNLOAD_RETRIES):
         try:
             with urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT) as resp:
                 data = resp.read()
-        except (urllib.error.URLError, OSError) as e:
+        except (OSError, http.client.HTTPException) as e:  # no connection, or it broke off
             last_err = e
             continue
         if expected is not None:
@@ -392,27 +393,7 @@ def get_cached_tokenizer_path(name, cache_dir=None):
             f"Unknown tiktoken encoding or model name: {name!r} "
             f"(valid encodings: {', '.join(sorted(ENCODING_NAMES))})"
         )
-    if cache_dir is None:
-        cache_dir = Path.home() / ".cache" / "tuetoken"
-    else:
-        cache_dir = Path(cache_dir)
-
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached_path = cache_dir / f"{encoding_name}.json"
-
-    if cached_path.exists():
-        return str(cached_path)
-
-    # Download, convert, and cache
-    tokenizer_json = convert_tiktoken_encoding(encoding_name)
-
-    # Write atomically (PID-unique temp name prevents races across worker processes)
-    tmp_path = f"{cached_path}.{os.getpid()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(tokenizer_json, f)
-    os.replace(tmp_path, str(cached_path))
-
-    return str(cached_path)
+    return converted(f"{encoding_name}.json", lambda: convert_tiktoken_encoding(encoding_name), cache_dir)
 
 
 # --- tiktoken.model models (Kimi etc.): ranks file + custom pattern, no JSON ---
@@ -465,58 +446,29 @@ def build_tiktoken_model_json(ranks, pattern, special_tokens=None):
     }
 
 
-def _read_special_tokens_from_config(repo, revision=None):
-    """Read {content: id} special tokens from a repo's tokenizer_config.json
-    (`added_tokens_decoder`). Returns {} if unavailable."""
-    from huggingface_hub import hf_hub_download
-    kw = {"revision": revision} if revision else {}
-    try:
-        with open(hf_hub_download(repo, "tokenizer_config.json", **kw),
-                  encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
-        return {}
-    out = {}
-    for sid, info in (cfg.get("added_tokens_decoder") or {}).items():
-        content = info.get("content") if isinstance(info, dict) else None
-        if content:
-            out[content] = int(sid)
-    return out
+def _added_tokens(config):
+    """{content: id} of the special tokens in a `tokenizer_config.json`."""
+    return {info["content"]: int(i) for i, info in (config.get("added_tokens_decoder") or {}).items()
+            if isinstance(info, dict) and info.get("content")}
 
 
 def get_tiktoken_model_path(source, pattern, special_tokens=None, revision=None,
-                            model_file="tiktoken.model", cache_dir=None):
+                            model_file="tiktoken.model", cache_dir=None, fetch=None):
     """Path to a cached tokenizer.json built from a tiktoken-format model's ranks +
-    `pattern`. `source` is a local `tiktoken.model` path OR an HF repo id (downloads
-    the rank file). Specials default to the repo's tokenizer_config.json. Cached by
-    (rank-file, pattern), so the slow merge reconstruction runs once."""
-    if os.path.exists(source):
-        model_path, repo = source, None
+    `pattern`. `source` is the path of the rank file, a directory or an HF repo id.
+    Special tokens default to those of the model's tokenizer_config.json. The slow merge
+    reconstruction runs once for a file, a pattern and special tokens."""
+    if os.path.isfile(source):
+        model_path = source
     else:
-        from huggingface_hub import hf_hub_download
-        kw = {"revision": revision} if revision else {}
-        model_path = hf_hub_download(source, model_file, **kw)
-        repo = source
-    if special_tokens is None and repo is not None:
-        special_tokens = _read_special_tokens_from_config(repo, revision)
+        fetch = fetch or fetcher(source, revision=revision)
+        model_path = fetch(model_file)
+        if special_tokens is None:
+            special_tokens = _added_tokens(read_config(fetch))
 
-    key = hashlib.sha1(
-        (os.path.abspath(model_path) + "\x00" + pattern).encode("utf-8")
-    ).hexdigest()[:16]
-    if cache_dir is None:
-        cache_dir = Path.home() / ".cache" / "tuetoken"
-    else:
-        cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / f"tiktoken_model_{key}.json"
-    if not cached.exists():
-        ranks = load_tiktoken_model_file(model_path)
-        tj = build_tiktoken_model_json(ranks, pattern, special_tokens)
-        tmp = f"{cached}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(tj, f)
-        os.replace(tmp, str(cached))
-    return str(cached)
+    key = key_of([model_path], "v2", pattern, special_tokens or {})
+    return converted(f"tiktoken_model_{key}.json", lambda: build_tiktoken_model_json(
+        load_tiktoken_model_file(model_path), pattern, special_tokens), cache_dir)
 
 
 # --- auto pattern discovery (config-driven, no model-name hardcode, no exec) ---
@@ -565,27 +517,20 @@ def _extract_pat_str_from_source(src, var="pat_str"):
     return None
 
 
-def tiktoken_pattern_from_repo(repo, revision=None):
+def tiktoken_pattern_from_repo(repo, revision=None, fetch=None):
     """Best-effort split pattern for a tiktoken-format model: read the
     `tokenization_*.py` named by tokenizer_config.json's `auto_map` (config-driven,
     not by model name) and static-extract its `pat_str`. None if not applicable."""
-    from huggingface_hub import hf_hub_download
-    kw = {"revision": revision} if revision else {}
-    try:
-        with open(hf_hub_download(repo, "tokenizer_config.json", **kw),
-                  encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
-        return None
+    fetch = fetch or fetcher(repo, revision=revision)
+    cfg = read_config(fetch)
     ref = (cfg.get("auto_map") or {}).get("AutoTokenizer")
     if isinstance(ref, (list, tuple)):
         ref = ref[0] if ref else None
     if not isinstance(ref, str) or "." not in ref:
         return None
     module = ref.rsplit(".", 1)[0]  # "tokenization_kimi.TikTokenTokenizer" -> module
-    try:
-        with open(hf_hub_download(repo, module + ".py", **kw), encoding="utf-8") as f:
-            src = f.read()
-    except Exception:
+    path = find(fetch, module + ".py")
+    if path is None:
         return None
-    return _extract_pat_str_from_source(src)
+    with open(path, encoding="utf-8") as f:
+        return _extract_pat_str_from_source(f.read())
