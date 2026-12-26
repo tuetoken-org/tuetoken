@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import pickle
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -16,7 +17,7 @@ from huggingface_hub import errors  # noqa: E402
 
 import tuetoken  # noqa: E402
 from _small import MESSAGES, SPECIAL, TEXTS, tokenizer_json  # noqa: E402
-from tuetoken import _tiktoken  # noqa: E402
+from tuetoken import _files, _tiktoken  # noqa: E402
 
 SMALL = json.loads(tokenizer_json("gpt2"))  # ids 0 to 3 are special tokens, then come the bytes and the merges
 VOCAB = {token: i for token, i in SMALL["model"]["vocab"].items() if i > 3}
@@ -217,6 +218,24 @@ def test_many_at_once(tmp_path, home):
         toks = list(pool.map(lambda _: tuetoken.AutoTokenizer.from_pretrained(folder), range(24)))
     assert {tuple(t.encode("Hello world")) for t in toks} == {(1, *right_ids("tekken.json", "Hello world"))}
     assert [p.suffix for p in (home / ".cache" / "tuetoken").iterdir()] == [".json", ".json"]  # nothing left over
+
+
+def test_another_process_was_faster(tmp_path, monkeypatch):
+    def rename(part, path):  # as on Windows, which does not replace files
+        if os.path.exists(path):
+            raise FileExistsError(path)
+        os.replace(part, path)
+
+    monkeypatch.setattr(_files, "os", types.SimpleNamespace(**{**vars(os), "rename": rename}))
+    path = tmp_path / "made.json"
+
+    def make():
+        path.write_text('"theirs"')
+        return "ours"
+
+    for _ in range(2):
+        assert _files.converted("made.json", make, tmp_path) == str(path)
+        assert [p.name for p in tmp_path.iterdir()] == ["made.json"] and json.loads(path.read_text()) == "theirs"
 
 
 @pytest.mark.parametrize("post", [None, {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": False, "use_regex": True}])
