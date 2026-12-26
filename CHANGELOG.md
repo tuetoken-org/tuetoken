@@ -18,8 +18,8 @@ MB/s of text with `o200k_base` on one thread, 0.1.13 → 0.1.14:
 
 <sub>¹ Threadripper 7960X. ² Chinese, German, Russian and Arabic in equal parts. ³ Threadripper PRO 5955WX.</sub>
 
-- Apple silicon and ARM Linux: Russian and Arabic 2.6 to 4 times, Chinese 1.5 to 1.7 times as fast
-  into arrays, decoding 1.7 to 5.4 times. English and German into arrays on one thread are up to 4%
+- Apple silicon and ARM Linux: Russian and Arabic 2.6 to 4 times, Chinese 1.5 to 1.9 times as fast
+  into arrays, decoding 1.6 to 5 times. English and German into arrays on one thread are a few percent
   slower.
 - Long single texts are split over threads in every language and script.
 - Short calls: a new text of 1,000 characters 3.9 → 1.8 µs, decoding it 1.3 → 0.6 µs, `tokenize()`
