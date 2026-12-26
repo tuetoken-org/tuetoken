@@ -1,6 +1,7 @@
 """The files of a model, in a directory or in a repo on Hugging Face, and files made of them."""
 
 import atexit
+import contextlib
 import functools
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
@@ -109,18 +111,18 @@ def converted(name, make, cache_dir=None):
     except RuntimeError:  # a user without a home
         folder = os.devnull
     path = os.path.join(folder, name)
-    if os.path.exists(path):
-        return path
-    if name not in _not_kept:
+    if name not in _not_kept and not _can_be_read(path):
         data = make()
         try:
             os.makedirs(folder, exist_ok=True)
-            return _write(path, data)
+            _write(path, data)
         except OSError:
             if cache_dir:
                 raise
-            _not_kept[name] = _write(os.path.join(_temporary_folder(), name), data)
-    return _not_kept[name]
+            path = os.path.join(_temporary_folder(), name)
+            _write(path, data)
+            _not_kept[name] = path
+    return _not_kept.get(name, path)
 
 
 def _write(path, data):
@@ -129,8 +131,24 @@ def _write(path, data):
     try:
         with open(part, "w", encoding="utf-8") as f:
             json.dump(data, f)
-        os.replace(part, path)
+        os.rename(part, path)
+    except FileExistsError:  # Windows: another one was faster, and may be reading its file already
+        if not _can_be_read(path):
+            raise
     finally:
-        if os.path.exists(part):
+        with contextlib.suppress(OSError):
             os.remove(part)
-    return path
+
+
+def _can_be_read(path):
+    # Windows refuses it for a moment after a file got its name
+    for pause in (0.001, 0.01, 0.1, 1, None) if os.name == "nt" else (None,):
+        try:
+            with open(path, "rb"):
+                return True
+        except PermissionError:
+            if pause is None:
+                return False
+            time.sleep(pause)
+        except OSError:
+            return False
