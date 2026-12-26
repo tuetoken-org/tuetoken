@@ -97,7 +97,7 @@ def test_same_answers_as_transformers():
         tuetoken.patch_transformers()
         try:
             patched = load(AutoTokenizer, model, side)
-            assert patched.__dict__.get("_tue_auto") is not None, f"{model}: not accelerated"
+            assert patched._tue_auto is not None, f"{model}: not accelerated"
             got = [answer(patched, *c) for c in everything]
         finally:
             tuetoken.unpatch_transformers()
@@ -126,7 +126,8 @@ def test_encode_takes_the_same_options():
 
 def test_unknown_options():
     tok = tuetoken.AutoTokenizer.from_pretrained(MODELS[1])
-    for wrong in ({"padding": "longer"}, {"truncation": "yes"}, {"return_tensors": "tf"}):
+    for wrong in ({"padding": "longer"}, {"truncation": "yes"}, {"return_tensors": "tf"}, {"max_length": -1},
+                  {"split_special_tokens": True}, {"is_split_into_words": True}):
         try:
             tok("a", **wrong)
         except ValueError as e:

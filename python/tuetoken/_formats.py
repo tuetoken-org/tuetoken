@@ -11,11 +11,12 @@ Currently supports:
 """
 
 import base64
-import hashlib
+import functools
 import json
 import os
-from pathlib import Path
 
+from . import _tiktoken
+from ._files import converted, fetcher, find, key_of, read_config, read_json
 from ._tiktoken import _bytes_to_str
 
 # Standard special tokens for Tekken <= v7 (when `special_tokens` is omitted
@@ -135,30 +136,23 @@ def build_tekken_tokenizer_json(raw):
             "special": True,
         })
 
-    # Post-processor matching transformers' MistralCommonTokenizer: <s> $A </s>
+    # `<s>` before a text and nothing after it, as in transformers 5 with mistral-common
     bos_id = spec_by_str.get("<s>")
-    eos_id = spec_by_str.get("</s>")
     post_processor = None
-    if bos_id is not None and eos_id is not None:
+    if bos_id is not None:
         post_processor = {
             "type": "TemplateProcessing",
             "single": [
                 {"SpecialToken": {"id": "<s>", "type_id": 0}},
                 {"Sequence": {"id": "A", "type_id": 0}},
-                {"SpecialToken": {"id": "</s>", "type_id": 0}},
             ],
             "pair": [
                 {"SpecialToken": {"id": "<s>", "type_id": 0}},
                 {"Sequence": {"id": "A", "type_id": 0}},
-                {"SpecialToken": {"id": "</s>", "type_id": 0}},
                 {"SpecialToken": {"id": "<s>", "type_id": 1}},
                 {"Sequence": {"id": "B", "type_id": 1}},
-                {"SpecialToken": {"id": "</s>", "type_id": 1}},
             ],
-            "special_tokens": {
-                "<s>": {"id": "<s>", "ids": [bos_id], "tokens": ["<s>"]},
-                "</s>": {"id": "</s>", "ids": [eos_id], "tokens": ["</s>"]},
-            },
+            "special_tokens": {"<s>": {"id": "<s>", "ids": [bos_id], "tokens": ["<s>"]}},
         }
 
     tj = {
@@ -186,15 +180,9 @@ def build_tekken_tokenizer_json(raw):
         "added_tokens": added_tokens,
     }
 
-    default_cfg = {}
-    if "<s>" in spec_by_str:
-        default_cfg["bos_token"] = "<s>"
-    if "</s>" in spec_by_str:
-        default_cfg["eos_token"] = "</s>"
-    if "<pad>" in spec_by_str:
-        default_cfg["pad_token"] = "<pad>"
-    if "<unk>" in spec_by_str:
-        default_cfg["unk_token"] = "<unk>"
+    names = {"bos_token": "<s>", "eos_token": "</s>", "pad_token": "<pad>", "unk_token": "<unk>"}
+    default_cfg = {name: token for name, token in names.items() if token in spec_by_str}
+    default_cfg["padding_side"] = "left"
     return tj, default_cfg
 
 
@@ -203,32 +191,16 @@ def get_tekken_tokenizer_path(tekken_path, cache_dir=None):
 
     Returns `(cached_tokenizer_json_path, default_cfg_dict)`.
     """
-    abs_path = os.path.abspath(tekken_path)
-    st = os.stat(abs_path)
-    key = hashlib.sha1(f"v1\x00{abs_path}\x00{st.st_size}\x00{st.st_mtime_ns}".encode()).hexdigest()[:16]
-    cdir = Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "tuetoken")
-    cdir.mkdir(parents=True, exist_ok=True)
-    cached_tj = cdir / f"tekken_{key}.json"
-    cached_cfg = cdir / f"tekken_{key}.cfg.json"
-    if cached_tj.exists() and cached_cfg.exists():
-        with open(cached_cfg, encoding="utf-8") as f:
-            return str(cached_tj), json.load(f)
+    key = key_of([tekken_path], "v2")
 
-    with open(abs_path, encoding="utf-8") as f:
-        raw = json.load(f)
-    tj, default_cfg = build_tekken_tokenizer_json(raw)
+    @functools.lru_cache(maxsize=None)
+    def make():
+        with open(tekken_path, encoding="utf-8") as f:
+            return build_tekken_tokenizer_json(json.load(f))
 
-    pid = os.getpid()
-    tmp_tj = f"{cached_tj}.{pid}.tmp"
-    with open(tmp_tj, "w", encoding="utf-8") as f:
-        json.dump(tj, f)
-    os.replace(tmp_tj, str(cached_tj))
-
-    tmp_cfg = f"{cached_cfg}.{pid}.tmp"
-    with open(tmp_cfg, "w", encoding="utf-8") as f:
-        json.dump(default_cfg, f)
-    os.replace(tmp_cfg, str(cached_cfg))
-    return str(cached_tj), default_cfg
+    tj_path = converted(f"tekken_{key}.json", lambda: make()[0], cache_dir)
+    with open(converted(f"tekken_{key}.cfg.json", lambda: make()[1], cache_dir), encoding="utf-8") as f:
+        return tj_path, json.load(f)
 
 
 # --- Legacy vocab.json + merges.txt (OPT, GPT-2, RoBERTa, BART, CodeGen) ----
@@ -258,7 +230,7 @@ def _tok_content(v):
     return None
 
 
-def try_load_legacy_bpe_repo(repo_id, revision=None, cache_dir=None):
+def try_load_legacy_bpe_repo(repo_id, revision=None, cache_dir=None, fetch=None):
     """Best-effort converter for HF repos (or local directories) shipping
     `vocab.json` + `merges.txt` without `tokenizer.json` (e.g. `facebook/opt-125m`
     or legacy/fine-tuned Whisper repos).
@@ -266,97 +238,44 @@ def try_load_legacy_bpe_repo(repo_id, revision=None, cache_dir=None):
     Strictly fail-closed: returns `None` unless the repo metadata unambiguously
     identifies a standard ByteLevel BPE model.
     """
-    is_local_dir = os.path.isdir(repo_id)
-
-    def _fetch(filename):
-        if is_local_dir:
-            p = os.path.join(repo_id, filename)
-            if not os.path.isfile(p):
-                raise FileNotFoundError(p)
-            return p
-        from huggingface_hub import hf_hub_download
-        kw = {"revision": revision} if revision else {}
-        return hf_hub_download(repo_id, filename, **kw)
-
-    try:
-        vocab_path = _fetch("vocab.json")
-        merges_path = _fetch("merges.txt")
-    except Exception:
+    fetch = fetch or fetcher(repo_id, revision=revision)
+    vocab_path = find(fetch, "vocab.json")
+    merges_path = vocab_path and find(fetch, "merges.txt")
+    if merges_path is None:
         return None
 
-    cfg = {}
-    for name in ("special_tokens_map.json", "tokenizer_config.json"):
-        try:
-            with open(_fetch(name), encoding="utf-8") as f:
-                cfg.update(json.load(f))
-        except Exception:
-            pass
-    model_cfg = {}
-    try:
-        with open(_fetch("config.json"), encoding="utf-8") as f:
-            model_cfg = json.load(f)
-    except Exception:
-        pass
-
+    cfg = read_config(fetch)
     tok_cls = cfg.get("tokenizer_class") or ""
-    model_type = (model_cfg.get("model_type") or "").lower()
+    model_type = (read_json(fetch, "config.json").get("model_type") or "").lower()
     if tok_cls not in _LEGACY_BYTELEVEL_CLASSES and model_type not in _LEGACY_BYTELEVEL_MODEL_TYPES:
         return None
 
-    abs_v = os.path.abspath(vocab_path)
-    abs_m = os.path.abspath(merges_path)
-    st_v = os.stat(abs_v)
-    st_m = os.stat(abs_m)
-    at_path = None
-    at_sig = ""
-    try:
-        at_path = os.path.abspath(_fetch("added_tokens.json"))
-        st_a = os.stat(at_path)
-        at_sig = f"{at_path}:{st_a.st_size}:{st_a.st_mtime_ns}"
-    except Exception:
-        pass
-    atd = cfg.get("added_tokens_decoder") or {}
-    key = hashlib.sha1(
-        f"v3\x00{abs_v}:{st_v.st_size}:{st_v.st_mtime_ns}\x00{abs_m}:{st_m.st_size}:{st_m.st_mtime_ns}"
-        f"\x00{at_sig}\x00{len(atd)}\x00{tok_cls}\x00{model_type}\x00{cfg.get('add_prefix_space', False)}\x00{cfg.get('add_bos_token', True)}".encode()
-    ).hexdigest()[:16]
-    cdir = Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "tuetoken")
-    cdir.mkdir(parents=True, exist_ok=True)
-    cached_tj = cdir / f"legacy_bpe_{key}.json"
-    if cached_tj.exists():
-        return str(cached_tj), cfg
-
-    with open(abs_v, encoding="utf-8") as f:
+    with open(vocab_path, encoding="utf-8") as f:
         vocab = json.load(f)
     if not isinstance(vocab, dict) or "\u0120" not in vocab:
         return None
+
+    whisper = model_type == "whisper" or tok_cls.startswith("Whisper")
+    key = key_of([vocab_path, merges_path], "v4", model_type, {k: v for k, v in cfg.items() if k != "chat_template"})
+    return converted(f"legacy_bpe_{key}.json", lambda: _legacy_json(vocab, merges_path, cfg, model_type, tok_cls, whisper), cache_dir), cfg
+
+
+def _legacy_json(vocab, merges_path, cfg, model_type, tok_cls, whisper):
     merges = []
-    with open(abs_m, encoding="utf-8") as f:
+    with open(merges_path, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\r\n")
             if not line or line.startswith("#version"):
                 continue
             merges.append(line)
 
-    # Collect added / special tokens from added_tokens.json, added_tokens_decoder, and config
+    # {token: (id, special, single_word, lstrip, rstrip, normalized)}
     added_map = {}
-    if at_path is not None:
-        try:
-            with open(at_path, encoding="utf-8") as f:
-                for content, tid in json.load(f).items():
-                    is_whisper_ts = (
-                        (model_type == "whisper" or tok_cls.startswith("Whisper"))
-                        and content.startswith("<|") and content.endswith("|>")
-                        and "." in content
-                    )
-                    is_whisper_sp = (
-                        (model_type == "whisper" or tok_cls.startswith("Whisper"))
-                        and not is_whisper_ts
-                    )
-                    added_map[content] = (int(tid), is_whisper_sp, False, False, False, False)
-        except Exception:
-            pass
-    for sid, info in atd.items():
+    for content, tid in (cfg.get("added_tokens.json") or {}).items():
+        # Whisper's are special, but not the timestamps (`<|0.00|>`)
+        timestamp = content.startswith("<|") and content.endswith("|>") and "." in content
+        added_map[content] = (int(tid), whisper and not timestamp, False, False, False, False)
+    for sid, info in (cfg.get("added_tokens_decoder") or {}).items():
         if isinstance(info, dict) and info.get("content"):
             added_map[info["content"]] = (
                 int(sid),
@@ -391,7 +310,7 @@ def try_load_legacy_bpe_repo(repo_id, revision=None, cache_dir=None):
 
     add_prefix_space = bool(cfg.get("add_prefix_space", False))
     post_processor = None
-    if model_type == "whisper" or tok_cls.startswith("Whisper"):
+    if whisper:
         sot = added_map.get("<|startoftranscript|>")
         nts = added_map.get("<|notimestamps|>")
         eot_tok = _tok_content(cfg.get("eos_token")) or "<|endoftext|>"
@@ -431,7 +350,7 @@ def try_load_legacy_bpe_repo(repo_id, revision=None, cache_dir=None):
                 "add_prefix_space": add_prefix_space,
             }
 
-    tj = {
+    return {
         "version": "1.0",
         "model": {"type": "BPE", "vocab": vocab, "merges": merges},
         "pre_tokenizer": {
@@ -444,52 +363,61 @@ def try_load_legacy_bpe_repo(repo_id, revision=None, cache_dir=None):
         "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
         "added_tokens": added_tokens,
     }
-    tmp = f"{cached_tj}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(tj, f)
-    os.replace(tmp, str(cached_tj))
-    return str(cached_tj), cfg
 
 
-def try_load_tekken_repo(repo_id, revision=None, cache_dir=None):
-    """Download `tekken.json` from an HF repo (or load a local path) and convert
-    to a cached `tokenizer.json`. Returns `(tj_path, cfg_dict)` or `None`."""
-    if os.path.exists(repo_id):
-        tj_path, default_cfg = get_tekken_tokenizer_path(repo_id, cache_dir=cache_dir)
-        return tj_path, default_cfg
-    from huggingface_hub import hf_hub_download
-
-    kw = {"revision": revision} if revision else {}
-    try:
-        tk_path = hf_hub_download(repo_id, "tekken.json", **kw)
-    except Exception:
+def try_load_tekken_repo(source, revision=None, cache_dir=None, fetch=None):
+    """Convert a `tekken.json` to a cached `tokenizer.json`. `source` is the path of the file, a
+    directory or a repo id. Returns `(tj_path, cfg_dict)`, or `None` if there is no such file."""
+    if os.path.isfile(source):
+        return get_tekken_tokenizer_path(source, cache_dir=cache_dir)
+    fetch = fetch or fetcher(source, revision=revision)
+    path = find(fetch, "tekken.json")
+    if path is None:
         return None
-    tj_path, default_cfg = get_tekken_tokenizer_path(tk_path, cache_dir=cache_dir)
-    cfg = dict(default_cfg)
-    for name in ("special_tokens_map.json", "tokenizer_config.json"):
-        try:
-            with open(hf_hub_download(repo_id, name, **kw), encoding="utf-8") as f:
-                cfg.update(json.load(f))
-        except Exception:
-            pass
-    return tj_path, cfg
+    tj_path, default_cfg = get_tekken_tokenizer_path(path, cache_dir=cache_dir)
+    return tj_path, {**default_cfg, **read_config(fetch)}
+
+
+def with_added_tokens(tokenizer_json, tokens, cache_dir=None):
+    """The path of a copy of a tokenizer.json that also has these added tokens (dicts with
+    `content` and the flags). Ids are given as by `add_tokens` of Hugging Face's tokenizers."""
+    def make():
+        with open(tokenizer_json, encoding="utf-8") as f:
+            tj = json.load(f)
+        vocab = tj["model"]["vocab"]
+        added = {token["content"]: token for token in tj.get("added_tokens") or []}
+        new_id = max([len(vocab)] + [token["id"] + 1 for token in added.values()])
+        for token in tokens:
+            content, special = token["content"], bool(token.get("special"))
+            i = added[content]["id"] if content in added else vocab.get(content)
+            if i is None:
+                i, new_id = new_id, new_id + 1
+            flags = {name: bool(token.get(name)) for name in ("single_word", "lstrip", "rstrip")}
+            added[content] = {"id": i, "content": content, **flags, "special": special,
+                              "normalized": bool(token.get("normalized", not special))}
+        tj["added_tokens"] = sorted(added.values(), key=lambda token: token["id"])
+        return tj
+
+    return converted(f"added_{key_of([tokenizer_json], 'v1', tokens)}.json", make, cache_dir)
+
+
+def load_without_tokenizer_json(source, fetch, cache_dir=None):
+    """`(tj_path, cfg_dict)` for a model that has other files instead of a `tokenizer.json`:
+    `tekken.json`, `tiktoken.model`, or `vocab.json` + `merges.txt`. `None` if it has none of them."""
+    found = try_load_tekken_repo(source, cache_dir=cache_dir, fetch=fetch)
+    if found is None and find(fetch, "tiktoken.model"):
+        pattern = _tiktoken.tiktoken_pattern_from_repo(source, fetch=fetch)
+        if pattern is not None:
+            path = _tiktoken.get_tiktoken_model_path(source, pattern, cache_dir=cache_dir, fetch=fetch)
+            found = path, read_config(fetch)
+    return found or try_load_legacy_bpe_repo(source, cache_dir=cache_dir, fetch=fetch)
 
 
 def resolve_non_json_repo(repo_id, revision=None, cache_dir=None):
-    """Resolve an HF repo without `tokenizer.json` to a cached `tokenizer.json`
-    path for `Tokenizer.from_pretrained`: tries `tekken.json`, `tiktoken.model`,
-    then legacy `vocab.json` + `merges.txt`. Returns `str` path or `None`."""
-    res = try_load_tekken_repo(repo_id, revision=revision, cache_dir=cache_dir)
-    if res is not None:
-        return res[0]
-    from . import _tiktoken as _tt
-
-    pattern = _tt.tiktoken_pattern_from_repo(repo_id, revision)
-    if pattern is not None:
-        return _tt.get_tiktoken_model_path(repo_id, pattern=pattern, revision=revision, cache_dir=cache_dir)
-    legacy = try_load_legacy_bpe_repo(repo_id, revision=revision, cache_dir=cache_dir)
-    if legacy is not None:
-        return legacy[0]
-    return None
-
-
+    """For `Tokenizer.from_pretrained`, if Hugging Face has no `tokenizer.json` for `repo_id`: the
+    path of one that was made from other files, or the one in the directory `repo_id`, or `None`."""
+    fetch = fetcher(repo_id, revision=revision)
+    if os.path.isdir(repo_id) and find(fetch, "tokenizer.json"):
+        return fetch("tokenizer.json")
+    found = load_without_tokenizer_json(repo_id, fetch, cache_dir)
+    return found and found[0]

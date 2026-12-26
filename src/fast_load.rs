@@ -59,6 +59,8 @@ pub struct FastAddedToken {
     pub lstrip: bool,
     #[serde(default)]
     pub rstrip: bool,
+    #[serde(default)]
+    pub single_word: bool,
 }
 
 const KNOWN_TOKS: &[&str] = &[

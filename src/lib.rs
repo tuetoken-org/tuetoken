@@ -288,6 +288,19 @@ fn replaced_to_pystr<'py>(py: Python<'py>, buf: &[u8]) -> Bound<'py, PyString> {
     }
 }
 
+/// Where an unfinished character at the end of `text` begins. A timestamp of
+/// Whisper that is left out ends it: `transformers` decodes both sides on their
+/// own, so it becomes U+FFFD even if the rest of it follows.
+#[inline]
+fn unfinished_char(text: &[u8]) -> Option<usize> {
+    if *text.last()? < 0x80 {
+        return None;
+    }
+    let from = text.len().saturating_sub(3);
+    let at = from + text[from..].iter().rposition(|&b| b >= 0xC0)?;
+    matches!(std::str::from_utf8(&text[at..]), Err(e) if e.error_len().is_none()).then_some(at)
+}
+
 /// Build a Python ASCII `str` directly into `PyUnicode_New(len, 127)` when the
 /// caller has already proven every byte is `< 0x80` (zero UTF-8 scan).
 #[inline]
@@ -1551,6 +1564,8 @@ struct RawAddedToken {
     lstrip: bool,
     #[serde(default)]
     rstrip: bool,
+    #[serde(default)]
+    single_word: bool,
 }
 
 #[derive(Eq, PartialEq, Hash)]
@@ -1616,7 +1631,7 @@ impl<'de: 'a, 'a> serde::de::DeserializeSeed<'de> for VocabSeed<'_, 'a> {
         impl<'de: 'a, 'a> serde::de::Visitor<'de> for Vis<'_, 'a> {
             type Value = ();
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a vocab object")
+                f.write_str("the vocabulary of a BPE model (tuetoken supports no other models)")
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
                 if let Some(sz) = map.size_hint() {
@@ -1843,6 +1858,8 @@ struct AutoMeta {
     post_processor_json: Option<String>,
     prepend_scheme: String,
     known_token_ids: Vec<(String, u32)>,
+    // An added token that only counts where it stands alone, which we do not have
+    single_word: Option<String>,
 }
 
 fn detect_prepend_scheme_str(pre: &Value, norm: &Value) -> String {
@@ -5551,6 +5568,14 @@ impl Tokenizer {
                     }
                     let t = *ids.get_unchecked(i);
                     if t >= ts_begin {
+                        let len = dst.offset_from(base) as usize;
+                        if let Some(at) = unfinished_char(std::slice::from_raw_parts(base, len)) {
+                            if dst.add(16) > cap_end {
+                                ensure_cap(buf, &mut base, &mut dst, &mut cap_end, 16, n - i);
+                            }
+                            std::ptr::copy_nonoverlapping("\u{FFFD}".as_ptr(), base.add(at), 3);
+                            dst = base.add(at + 3);
+                        }
                         continue;
                     }
                     let ti = t as usize;
@@ -5669,7 +5694,12 @@ impl Tokenizer {
         macro_rules! emit_tok {
             ($t:expr, $rem_toks:expr, $unfilt:expr) => {{
                 let t: u32 = $t;
-                if $unfilt || t < ts_begin {
+                if !$unfilt && t >= ts_begin {
+                    let len = dst.offset_from(base) as usize;
+                    if unfinished_char(std::slice::from_raw_parts(base, len)).is_some() {
+                        return None; // rare: the slice path knows what to do
+                    }
+                } else {
                     let ti = t as usize;
                     if ti < ndt {
                         let e = *dtp.add(ti);
@@ -12369,9 +12399,13 @@ impl Tokenizer {
 
         let vocab_size = fl.vocab_size;
         let mut added_meta: Vec<(String, u32, bool, bool, bool)> = Vec::with_capacity(fl.added_tokens.len());
+        let mut single_word = None;
         for at in fl.added_tokens {
             if let Some(id) = at.id {
                 if let Some(content) = at.content {
+                    if at.single_word {
+                        single_word = Some(content.clone());
+                    }
                     added_meta.push((content, id as u32, at.special, at.lstrip, at.rstrip));
                 }
             }
@@ -12568,6 +12602,7 @@ impl Tokenizer {
                 post_processor_json,
                 prepend_scheme: prepend_scheme_str,
                 known_token_ids: fl.known_token_ids,
+                single_word,
             },
         };
         tk.build_chunk_table();
@@ -12639,7 +12674,8 @@ impl Tokenizer {
     }
 }
 
-type AutoMetaTuple = (Vec<(String, u32, bool, bool, bool)>, Option<String>, String, Vec<(String, u32)>);
+type AutoMetaTuple =
+    (Vec<(String, u32, bool, bool, bool)>, Option<String>, String, Vec<(String, u32)>, Option<String>);
 
 #[pymethods]
 impl Tokenizer {
@@ -12823,12 +12859,16 @@ impl Tokenizer {
 
         // Collect added_tokens metadata + extend id space
         let mut added_meta: Vec<(String, u32, bool, bool, bool)> = Vec::new();
+        let mut single_word = None;
         if let Some(arr) = raw.added_tokens {
             added_meta.reserve(arr.len());
             for at in arr {
                 if let Some(id) = at.id {
                     vocab_size = vocab_size.max(id as usize + 1);
                     if let Some(content) = at.content {
+                        if at.single_word {
+                            single_word = Some(content.clone());
+                        }
                         added_meta.push((content, id as u32, at.special, at.lstrip, at.rstrip));
                     }
                 }
@@ -13109,6 +13149,7 @@ impl Tokenizer {
                 post_processor_json,
                 prepend_scheme: prepend_scheme_str,
                 known_token_ids,
+                single_word,
             },
         };
         tk.build_chunk_table();
@@ -13123,6 +13164,7 @@ impl Tokenizer {
             self.auto_meta.post_processor_json.clone(),
             self.auto_meta.prepend_scheme.clone(),
             self.auto_meta.known_token_ids.clone(),
+            self.auto_meta.single_word.clone(),
         )
     }
 
@@ -15377,6 +15419,11 @@ impl DecodeStream {
     #[inline]
     fn append_token_bytes(tok: &Tokenizer, skip_special: bool, pending: &mut Vec<u8>, token_id: u32) -> bool {
         if token_id >= tok.whisper_ts_begin {
+            if let Some(at) = unfinished_char(pending) {
+                pending.truncate(at);
+                pending.extend_from_slice("\u{FFFD}".as_bytes());
+                return false;
+            }
             return true;
         }
         let dt = tok.decode_table();
@@ -15404,7 +15451,8 @@ impl DecodeStream {
             let tok = self.tok.borrow(py);
             let before = self.pending.len();
             Self::append_token_bytes(&tok, self.skip_special, &mut self.pending, token_id);
-            if self.pending.len() == before {
+            // (a timestamp may have ended a character, see `unfinished_char`)
+            if self.pending.len() == before && (before == 0 || token_id < tok.whisper_ts_begin) {
                 return PyString::new(py, "");
             }
             if self.whole && tok.byte_fallback {
@@ -15529,8 +15577,8 @@ impl DecodeStream {
 
 #[pymethods]
 impl DecodeStream {
-    /// Feed one token id and return any newly completed UTF-8 text (`""` if the
-    /// token only contributes to an incomplete multi-byte character or is skipped).
+    /// Take the next token id and return the text that is now complete: `""` for
+    /// a part of a character, or for a special token that is left out.
     fn step<'py>(&mut self, py: Python<'py>, token_id: u32) -> Bound<'py, PyString> {
         // the usual token: short ASCII text, with nothing held back
         if self.pending.is_empty() {
@@ -15550,8 +15598,8 @@ impl DecodeStream {
         self.step_any(py, token_id)
     }
 
-    /// Feed a sequence of token ids (`list[int]`, 1D NumPy/torch/array buffer,
-    /// or any iterable of ints) in one Rust call and return newly completed text.
+    /// `step` for several ids at once: a list, a one-dimensional integer array or
+    /// a CPU tensor.
     fn step_many<'py>(&mut self, py: Python<'py>, tokens: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyString>> {
         if self.whole {
             let ids: Vec<u32> = match tokens.extract() {
@@ -15698,8 +15746,8 @@ impl DecodeStream {
         Ok(self.drain_ready(py, strip_space, per_byte))
     }
 
-    /// Flush any remaining incomplete trailing bytes at end-of-stream (replacing
-    /// truncated UTF-8 with `\u{FFFD}` to match `decode()`).
+    /// The end of the stream: return what is still held back. A character that
+    /// was never completed becomes U+FFFD, as in `decode`.
     fn flush<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyString> {
         if self.pending.is_empty() {
             return PyString::new(py, "");
@@ -15725,14 +15773,14 @@ impl DecodeStream {
         res
     }
 
-    /// Reset internal byte buffer and SentencePiece leading-space state for reuse.
+    /// Start again, for the next sequence.
     fn reset(&mut self) {
         self.pending.clear();
         self.held.clear();
         self.emitted_any = false;
     }
 
-    /// Number of incomplete trailing UTF-8 bytes currently buffered.
+    /// Number of bytes that are held back.
     #[getter]
     fn pending_bytes(&self) -> usize {
         self.pending.len()

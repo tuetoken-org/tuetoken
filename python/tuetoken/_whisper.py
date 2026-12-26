@@ -1,11 +1,11 @@
-"""Whisper-specific tokenizer helpers (prefix tokens, timestamps, offsets, normalization).
+"""What only Whisper models need: prompts for language and task, timestamps with their
+offsets, and texts in the form in which word error rates are computed.
 
-Config-driven: activated automatically by `AutoTokenizer` whenever a model's
-`tokenizer_config.json` declares `WhisperTokenizer*` or its `tokenizer.json`
-contains Whisper's signature `<|startoftranscript|>`, `<|notimestamps|>`, and
-`<|0.00|>` timestamp tokens. Zero `transformers` runtime dependency.
+`AutoTokenizer` uses this for a tokenizer whose config names the class `WhisperTokenizer`,
+or which has the tokens `<|startoftranscript|>`, `<|notimestamps|>` and `<|0.00|>`.
 """
 
+import functools
 import json
 import re
 import unicodedata
@@ -262,36 +262,41 @@ def whisper_compute_offsets(token_ids, core, timestamp_begin, time_precision=0.0
     return offsets
 
 
+# Letters that NFKD does not take apart
+_LETTERS = str.maketrans({
+    "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "ß": "ss", "ẞ": "SS", "đ": "d", "Đ": "D",
+    "ð": "d", "Ð": "D", "þ": "th", "Þ": "th", "ł": "l", "Ł": "L",
+})
+
+
 def basic_normalize(text, remove_diacritics=False):
-    """Whisper BasicTextNormalizer (uses HF's if installed, else pure-Python fallback)."""
-    try:
-        from transformers.models.whisper.english_normalizer import BasicTextNormalizer
-        return BasicTextNormalizer(remove_diacritics=remove_diacritics)(text)
-    except Exception:
-        s = text.lower()
-        s = re.sub(r"[<\[][^>\]]*[>\]]", "", s)
-        s = re.sub(r"\(([^)]+?)\)", "", s)
-        s = unicodedata.normalize("NFKD" if remove_diacritics else "NFKC", s)
-        out = []
-        for ch in s:
-            cat = unicodedata.category(ch)
-            if remove_diacritics and cat == "Mn":
-                continue
-            if cat[0] in ("M", "S", "P"):
-                out.append(" ")
-            else:
-                out.append(ch)
-        return re.sub(r"\s+", " ", "".join(out)).strip()
+    """Whisper's `BasicTextNormalizer`, for all languages: lower case, without punctuation,
+    symbols and anything in brackets."""
+    text = re.sub(r"[<\[][^>\]]*[>\]]", "", text.lower())
+    text = re.sub(r"\(([^)]+?)\)", "", text)
+    if remove_diacritics:
+        text = unicodedata.normalize("NFKD", text).translate(_LETTERS)
+        text = "".join(c for c in text if unicodedata.category(c) != "Mn")
+    else:
+        text = unicodedata.normalize("NFKC", text)
+    text = "".join(" " if unicodedata.category(c)[0] in "MSP" else c for c in text)
+    return re.sub(r"\s+", " ", text.lower())
 
 
-def english_normalize(text, normalizer_json_path=None):
-    """Whisper EnglishTextNormalizer (uses HF's if installed, else basic_normalize)."""
+@functools.lru_cache(maxsize=4)
+def _english_normalizer(normalizer_json):
     try:
         from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
-        mapping = None
-        if normalizer_json_path:
-            with open(normalizer_json_path, encoding="utf-8") as f:
-                mapping = json.load(f)
-        return EnglishTextNormalizer(mapping)(text)
-    except Exception:
-        return basic_normalize(text)
+    except ImportError as e:
+        raise ImportError("normalize=True takes the rules for English from `transformers`, which is not installed; "
+                          "basic_normalize=True works without it") from e
+    if normalizer_json is None:
+        raise ValueError("normalize=True needs the normalizer.json of a Whisper repo, which is missing here")
+    with open(normalizer_json, encoding="utf-8") as f:
+        return EnglishTextNormalizer(json.load(f))
+
+
+def english_normalize(text, normalizer_json=None):
+    """Whisper's `EnglishTextNormalizer`, from `transformers`: `basic_normalize` plus numbers,
+    contractions, titles and British spellings. `normalizer_json` is the list of spellings."""
+    return _english_normalizer(normalizer_json)(text)

@@ -1,18 +1,17 @@
-"""HF-compatible tokenizer API on top of tuetoken's fast Rust core.
+"""`AutoTokenizer`: the interface of `transformers` on top of the Rust core.
 
-`AutoTokenizer` mirrors enough of `transformers.PreTrainedTokenizerFast` to be a
-drop-in for LLM use: special-token-aware `encode`, `__call__` with
-padding/truncation/`return_tensors`, `decode(skip_special_tokens=...)`,
-`apply_chat_template` (Jinja2), and the usual conversion helpers/properties.
-
-The heavy BPE stays in Rust (`tuetoken._core.Tokenizer.encode_ordinary`); only the
-special-token splitting, post-processor (BOS/EOS/CLS/SEP), padding/truncation, and
-chat-template rendering live here. Parsed from the model's own `tokenizer.json` +
-`tokenizer_config.json`, never the model name.
+The core (`tuetoken._core.Tokenizer`) finds the special tokens in a text, encodes, cuts,
+pads and decodes. Here are the rest of a model's tokenizer, namely the names of the
+special tokens, the tokens to put around a text and the chat template, and the options in
+the spelling of `transformers`. All of it comes from the model's own files
+(`tokenizer.json`, `tokenizer_config.json`, ...), never from its name.
 """
+import copy
+import functools
 import json
 import os
 import warnings
+from . import _chat, _files, _formats, _tiktoken
 from ._core import Tokenizer as _Core
 
 
@@ -27,13 +26,28 @@ def _tok_str(v):
     return None
 
 
-class _ChatDict(dict):
-    """Tokenized chat output ({input_ids, attention_mask}) that also supports
-    `.to(device)` for the common `model.generate(**tok.apply_chat_template(...))`
-    / `.to(model.device)` pattern. No torch import unless tensors are present."""
-    def to(self, device):
-        return _ChatDict((k, v.to(device) if hasattr(v, "to") else v)
-                         for k, v in self.items())
+class _Batch(dict):
+    """What encoding returns: a dict whose entries are attributes as well (`batch.input_ids`)."""
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(f"no {name!r} here, only {', '.join(map(str, self))}") from None
+
+    @property
+    def data(self):
+        """The dict itself."""
+        return self
+
+    def to(self, device, **options):
+        """Move all tensors to `device`; returns the batch itself."""
+        for k, v in self.items():
+            if hasattr(v, "to"):
+                self[k] = v.to(device, **options)
+        return self
 
 
 _NO_SPECIALS = ([], [])
@@ -51,6 +65,36 @@ _CLASS_TOKENS = (
     ("BartTokenizer", _ROBERTA_TOKENS),
     ("GemmaTokenizer", {"mask_token": "<mask>"}),
 )
+
+_TOKEN_NAMES = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
+_CODE_LLAMA_TOKENS = {"prefix_token": "▁<PRE>", "suffix_token": "▁<SUF>", "middle_token": "▁<MID>", "eot_token": "▁<EOT>"}
+
+# These classes fill up short texts on the left, if the config does not say where
+_PAD_LEFT = ("LlamaTokenizer", "CodeLlamaTokenizer", "GemmaTokenizer", "CohereTokenizer")
+# and only these look at `add_bos_token` and `add_eos_token`
+_START_AND_END = (*_PAD_LEFT, "GPTNeoXTokenizer")
+
+
+def _tokens_of(config):
+    """The added tokens that the files next to a tokenizer.json list, as dicts, each with True if
+    its flags count more than those in the tokenizer.json."""
+    named = [config.get(name) for name in _TOKEN_NAMES]
+    for name in ("additional_special_tokens", "extra_special_tokens"):
+        more = config.get(name) or ()
+        named += more.values() if isinstance(more, dict) else more
+    if (config.get("tokenizer_class") or "").startswith("CodeLlamaTokenizer"):
+        named += [config.get(name, token) for name, token in _CODE_LLAMA_TOKENS.items()]
+    named = {_tok_str(token): token for token in named if _tok_str(token)}
+    numbered = config.get("added_tokens_decoder") or {}
+    tokens = {token["content"]: ({**token, "special": bool(token.get("special")) or token["content"] in named}, True)
+              for _, token in sorted((int(i), token) for i, token in numbered.items()) if token.get("content")}
+    older = config.get("added_tokens.json") or {}
+    for content in (*sorted(older, key=older.get), *named):
+        if content not in tokens:
+            flags = named[content] if isinstance(named.get(content), dict) else {}
+            tokens[content] = {**flags, "content": content, "special": content in named}, False
+    return tokens.values()
+
 
 # `padding` and `truncation` in the spellings of transformers
 _PADDING = {None: False, False: False, "do_not_pad": False, True: True, "longest": True,
@@ -79,17 +123,50 @@ def _share(first, second, most):
     return (short, long) if first <= second else (long, short)
 
 
-def _warn_ignored(options):
-    """Say it when an option of transformers has no effect here."""
+def _not_here(options):
+    """Say it when an option of transformers has no effect here: with an error if the ids
+    would be other ones, else with a warning."""
     names = [k for k, v in options.items() if v and k != "verbose"]
-    if names:
-        warnings.warn(f"tuetoken.AutoTokenizer ignores {', '.join(names)}. The tokenizers of transformers support "
-                      "it, also when tuetoken.patch_transformers() makes them faster.", stacklevel=3)
+    if not names:
+        return
+    other = ("The tokenizers of transformers support it, also when tuetoken.patch_transformers() "
+             "makes them faster.")
+    if "split_special_tokens" in names or "is_split_into_words" in names:
+        raise ValueError(f"tuetoken.AutoTokenizer has no {', '.join(names)}. {other}")
+    warnings.warn(f"tuetoken.AutoTokenizer ignores {', '.join(names)}. {other}", stacklevel=3)
 
 
 class AutoTokenizer:
+    """The tokenizer of a model, with the interface of `transformers.AutoTokenizer`.
+
+        tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
+        tok("Hello world")                                  # input_ids, attention_mask
+        tok.decode(ids, skip_special_tokens=True)
+        tok.apply_chat_template(messages, add_generation_prompt=True)
+
+    It gives the same ids and texts, and takes the same options. What differs:
+
+    - If a model names no token to pad with, its end-of-sequence token is used.
+    - Arrays and tensors are always filled up to one length.
+    - `vocab_size` counts the added tokens too, like `len(tok)`, and `all_special_ids`
+      has every token marked as special, not only those with a name.
+    - Texts are decoded as they are; `clean_up_tokenization_spaces` is ignored, as in
+      current versions of transformers.
+    - The start and end tokens that a config asks for (`add_bos_token`) are added, as in
+      transformers 4: a text for DeepSeek begins with BOS. Version 5 leaves them out.
+    - Special tokens count wherever they are in a text. If a file marks them as
+      `normalized` (older ones of Llama 2), the ids around them can differ, as they do
+      from version to version of transformers.
+    - The vocabulary cannot be changed, and `pad`, `save_pretrained`, offsets,
+      `split_special_tokens` and the `<FILL_ME>` of CodeLlama are missing. For these,
+      load the model with `transformers` after `tuetoken.patch_transformers()`.
+
+    Any number of threads can share one tokenizer; copying and pickling work.
+    """
+
     is_fast = True
     # filled by `_post_prefix_suffix`
+    _start_and_end = (False, False)
     _ps_cache = None
     _ps_exact = False
     _pair_cache = None
@@ -100,15 +177,27 @@ class AutoTokenizer:
     def __init__(self, tokenizer_json, config=None, warmup=None,
                  language=None, task=None, predict_timestamps=None,
                  normalizer_json=None):
-        self._tokenizer_json = tokenizer_json
-        self._core = _Core(tokenizer_json)
         self._cfg = config or {}
         self._normalizer_json = normalizer_json
 
         # Fast metadata extracted during the single Rust parse (avoids re-parsing
         # the full 12+ MB tokenizer.json in Python; full id<->token dicts are
         # built lazily only if get_vocab/convert_*_to_* are called).
-        added_rows, post_json, prepend_scheme, known_ids = self._core._auto_meta()
+        self._core = _Core(tokenizer_json)
+        meta = self._core._auto_meta()
+        if not self._cfg.get("tuetoken_as_is"):
+            # some tokens of a model are only in its config, and transformers adds them
+            known = {content: tuple(map(bool, flags)) for content, _, *flags in meta[0]}
+            missing = [token for token, counts in _tokens_of(self._cfg) if token["content"] not in known or (
+                counts and known[token["content"]] != tuple(bool(token.get(k)) for k in ("special", "lstrip", "rstrip")))]
+            if missing:
+                tokenizer_json = _formats.with_added_tokens(tokenizer_json, missing)
+                self._core = _Core(tokenizer_json)
+                meta = self._core._auto_meta()
+        self._tokenizer_json = tokenizer_json
+        added_rows, post_json, prepend_scheme, known_ids, alone = meta
+        if alone is not None:
+            raise ValueError(f"tuetoken has no added tokens with single_word=True, such as {alone!r}")
         self._id_to_token_cache = None
         self._token_to_id_cache = None
         self._added = [
@@ -148,11 +237,14 @@ class AutoTokenizer:
         self.cls_token = named("cls_token")
         self.mask_token = named("mask_token")
         self.chat_template = c.get("chat_template")
-        self.add_bos_token = c.get("add_bos_token")
-        self.add_eos_token = c.get("add_eos_token")
+        kind = c.get("tokenizer_class") or ""
+        flags = c if not kind or kind.startswith(_START_AND_END) else {}
+        self._start_and_end = bool(flags.get("add_bos_token")), bool(flags.get("add_eos_token"))
         mml = c.get("model_max_length")
         self.model_max_length = mml if isinstance(mml, int) and mml < int(1e15) else None
-        self.padding_side = c.get("padding_side", "right")
+        # (DeepSeek's is a "LlamaTokenizer" with byte-level tokens: there transformers takes its general class)
+        left = kind.startswith(_PAD_LEFT) and not (kind.startswith("Llama") and prepend_scheme == "none")
+        self.padding_side = c.get("padding_side") or ("left" if left else "right")
         self.truncation_side = c.get("truncation_side", "right")
         # Some tokenizers (RoBERTa/BERT family) keep their pad token only in the
         # transformers class default, not any config file. Fall back to the common
@@ -180,9 +272,11 @@ class AutoTokenizer:
             [bool(a.get("rstrip", False)) for a in self._added],
             scheme,
         )
-        # A token with a name is special even if the file does not mark it.
-        names = (self.bos_token, self.eos_token, self.unk_token, self.pad_token,
-                 self.sep_token, self.cls_token, self.mask_token)
+        # A token with a name is special even if the file does not mark it
+        # (`patch_transformers()` has a tokenizer in which transformers has marked them already).
+        names = () if c.get("tuetoken_as_is") else (
+            self.bos_token, self.eos_token, self.unk_token, self.pad_token,
+            self.sep_token, self.cls_token, self.mask_token)
         self._named_special = tuple(sorted(
             {self._added_content_to_id[t] for t in names if t in self._added_content_to_id} - self._special_ids))
         if self._named_special:
@@ -296,7 +390,7 @@ class AutoTokenizer:
         """Load a tiktoken-format model (ships a `tiktoken.model` rank file + a
         custom split regex, e.g. Kimi-K2) that has no `tokenizer.json`.
 
-        `source` is a local `tiktoken.model` path or an HF repo id. `pattern` is the
+        `source` is the path of the file, a directory or a repo id. `pattern` is the
         model's tiktoken split regex — its `pat_str`, found in the model's
         tokenization_*.py (it lives in no config file, so it must be supplied).
         Special tokens default to the repo's tokenizer_config.json. Returns a full
@@ -308,26 +402,15 @@ class AutoTokenizer:
                 "(its pat_str, from the model's tokenization_*.py); it is not stored "
                 "in any config file"
             )
-        from . import _tiktoken as _tt
-        tj_path = _tt.get_tiktoken_model_path(source, pattern, special_tokens, revision)
-        cfg = {}
-        if not os.path.exists(source):
-            from huggingface_hub import hf_hub_download
-            kw = {"revision": revision} if revision else {}
-            for name in ("special_tokens_map.json", "tokenizer_config.json"):
-                try:
-                    with open(hf_hub_download(source, name, **kw), encoding="utf-8") as f:
-                        cfg.update(json.load(f))
-                except Exception:
-                    pass
+        tj_path = _tiktoken.get_tiktoken_model_path(source, pattern, special_tokens, revision)
+        cfg = {} if os.path.isfile(source) else _files.read_config(_files.fetcher(source, revision=revision))
         return cls(tj_path, cfg, warmup=warmup)
 
     @classmethod
     def from_tekken(cls, source, revision=None, warmup=None):
         """Load a Mistral `tekken.json` model (e.g. Devstral-Small, Mistral-Small-3.2,
-        Magistral-Small) from a local `tekken.json` path or HF repo id."""
-        from . import _formats as _fmt
-        res = _fmt.try_load_tekken_repo(source, revision=revision)
+        Magistral-Small): the path of the file, a directory or a repo id."""
+        res = _formats.try_load_tekken_repo(source, revision=revision)
         if res is None:
             raise FileNotFoundError(f"no tekken.json found for {source!r}")
         tj_path, cfg = res
@@ -350,117 +433,29 @@ class AutoTokenizer:
 
         Raises an error if tuetoken cannot reproduce the tokenizer exactly.
         """
-        extra = dict(language=language, task=task, predict_timestamps=predict_timestamps)
+        fetch = _files.fetcher(repo_id, revision=revision, local_files_only=local_files_only or None,
+                               cache_dir=cache_dir, token=token)
 
-        # Fast local-directory loading (zero huggingface_hub / network calls).
-        if isinstance(repo_id, (str, os.PathLike)) and os.path.isdir(repo_id):
-            d = os.fspath(repo_id)
-            tj = os.path.join(d, "tokenizer.json")
-            if os.path.isfile(tj):
-                cfg = {}
-                for name in ("special_tokens_map.json", "tokenizer_config.json"):
-                    p = os.path.join(d, name)
-                    if os.path.isfile(p):
-                        with open(p, encoding="utf-8") as f:
-                            cfg.update(json.load(f))
-                if not cfg.get("chat_template"):
-                    ct = os.path.join(d, "chat_template.jinja")
-                    if os.path.isfile(ct):
-                        with open(ct, encoding="utf-8") as f:
-                            cfg["chat_template"] = f.read()
-                norm_json = None
-                if (cfg.get("tokenizer_class") or "").startswith("Whisper"):
-                    cand = os.path.join(d, "normalizer.json")
-                    if os.path.isfile(cand):
-                        norm_json = cand
-                return cls(tj, cfg, warmup=warmup, normalizer_json=norm_json, **extra)
-            tek = os.path.join(d, "tekken.json")
-            if os.path.isfile(tek):
-                return cls.from_tekken(tek, warmup=warmup)
-            from . import _formats as _fmt
-            legacy = _fmt.try_load_legacy_bpe_repo(d, revision=revision)
-            if legacy is not None:
-                tj_path, cfg = legacy
-                norm_json = None
-                if (cfg.get("tokenizer_class") or "").startswith("Whisper"):
-                    cand = os.path.join(d, "normalizer.json")
-                    if os.path.isfile(cand):
-                        norm_json = cand
-                return cls(tj_path, cfg, warmup=warmup, normalizer_json=norm_json, **extra)
-            raise FileNotFoundError(
-                f"no tokenizer.json, tekken.json, or vocab.json+merges.txt found in {d!r}"
-            )
+        def load(tokenizer_json, config):
+            whisper = (config.get("tokenizer_class") or "").startswith("Whisper")
+            return cls(tokenizer_json, config, warmup=warmup, language=language, task=task,
+                       predict_timestamps=predict_timestamps,
+                       normalizer_json=_files.find(fetch, "normalizer.json") if whisper else None)
 
-        from huggingface_hub import hf_hub_download
-        kw = {}
-        if revision:
-            kw["revision"] = revision
-        if local_files_only:
-            kw["local_files_only"] = True
-        if cache_dir is not None:
-            kw["cache_dir"] = cache_dir
-        if token is not None:
-            kw["token"] = token
-        try:
-            tj = hf_hub_download(repo_id, "tokenizer.json", **kw)
-        except Exception as e:
-            # 1. Mistral Tekken format (tekken.json — Devstral, Mistral-Small-3.2,
-            #    Magistral, Pixtral, ...)?
-            from . import _formats as _fmt
-            res = _fmt.try_load_tekken_repo(repo_id, revision=revision)
-            if res is not None:
-                tj_path, cfg = res
-                return cls(tj_path, cfg, warmup=warmup, **extra)
-            # 2. tiktoken-format model (ships tiktoken.model + a tokenization_*.py,
-            #    e.g. Kimi-K2 / Kimi-VL)? Recover pat_str via pure static AST.
-            from . import _tiktoken as _tt
-            pattern = _tt.tiktoken_pattern_from_repo(repo_id, revision)
-            if pattern is not None:
-                return cls.from_tiktoken_model(repo_id, pattern=pattern, revision=revision, warmup=warmup)
-            # 3. Legacy ByteLevel BPE (vocab.json + merges.txt, e.g. OPT / legacy Whisper)?
-            legacy = _fmt.try_load_legacy_bpe_repo(repo_id, revision=revision)
-            if legacy is not None:
-                tj_path, cfg = legacy
-                norm_json = None
-                if (cfg.get("tokenizer_class") or "").startswith("Whisper"):
-                    try:
-                        norm_json = hf_hub_download(repo_id, "normalizer.json", **kw)
-                    except Exception:
-                        pass
-                return cls(tj_path, cfg, warmup=warmup, normalizer_json=norm_json, **extra)
-            # Not auto-recoverable: actionable error if it IS tiktoken-format, else
-            # re-raise the original download failure.
-            try:
-                hf_hub_download(repo_id, "tiktoken.model", **kw)
-            except Exception:
-                raise e
+        tokenizer_json = _files.find(fetch, "tokenizer.json")
+        if tokenizer_json is not None:
+            return load(tokenizer_json, _files.read_config(fetch))
+        found = _formats.load_without_tokenizer_json(repo_id, fetch)
+        if found is not None:
+            return load(*found)
+        if _files.find(fetch, "tiktoken.model"):
             raise ValueError(
-                f"{repo_id!r} ships a tiktoken.model but its split pattern could not "
-                "be auto-extracted; load it with AutoTokenizer.from_tiktoken_model("
-                "repo_id, pattern=<the model's pat_str>)."
-            ) from None
-        cfg = {}
-        # special_tokens_map.json is legacy; tokenizer_config.json wins (matches
-        # transformers), so load the map FIRST and let the config override it.
-        for name in ("special_tokens_map.json", "tokenizer_config.json"):
-            try:
-                with open(hf_hub_download(repo_id, name, **kw), encoding="utf-8") as f:
-                    cfg.update(json.load(f))
-            except Exception:
-                pass
-        if not cfg.get("chat_template"):
-            try:
-                with open(hf_hub_download(repo_id, "chat_template.jinja", **kw), encoding="utf-8") as f:
-                    cfg["chat_template"] = f.read()
-            except Exception:
-                pass
-        norm_json = None
-        if (cfg.get("tokenizer_class") or "").startswith("Whisper"):
-            try:
-                norm_json = hf_hub_download(repo_id, "normalizer.json", **kw)
-            except Exception:
-                pass
-        return cls(tj, cfg, warmup=warmup, normalizer_json=norm_json, **extra)
+                f"{repo_id!r} has a tiktoken.model, but no split pattern could be found for it: use "
+                "AutoTokenizer.from_tiktoken_model(repo_id, pattern=<the model's pat_str>)")
+        if os.path.isdir(repo_id):
+            raise FileNotFoundError(
+                f"no tokenizer.json, tekken.json, tiktoken.model or vocab.json with merges.txt in {os.fspath(repo_id)!r}")
+        return fetch("tokenizer.json")  # raises the error of Hugging Face
 
     # ---- token <-> id helpers ----------------------------------------------
     def get_vocab(self):
@@ -499,20 +494,36 @@ class AutoTokenizer:
         """Id of the beginning-of-sequence token, or None if the model has none."""
         return self._id(self.bos_token)
 
+    @bos_token_id.setter
+    def bos_token_id(self, value):
+        self.bos_token = None if value is None else self.convert_ids_to_tokens(value)
+
     @property
     def eos_token_id(self):
         """Id of the end-of-sequence token, or None if the model has none."""
         return self._id(self.eos_token)
+
+    @eos_token_id.setter
+    def eos_token_id(self, value):
+        self.eos_token = None if value is None else self.convert_ids_to_tokens(value)
 
     @property
     def pad_token_id(self):
         """Id of the padding token, or None if the model has none."""
         return self._id(self.pad_token)
 
+    @pad_token_id.setter
+    def pad_token_id(self, value):
+        self.pad_token = None if value is None else self.convert_ids_to_tokens(value)
+
     @property
     def unk_token_id(self):
         """Id of the unknown token, or None if the model has none."""
         return self._id(self.unk_token)
+
+    @unk_token_id.setter
+    def unk_token_id(self, value):
+        self.unk_token = None if value is None else self.convert_ids_to_tokens(value)
 
     @property
     def all_special_ids(self):
@@ -547,10 +558,16 @@ class AutoTokenizer:
         return out
 
     def convert_tokens_to_ids(self, tokens):
-        """The id of a token, or the ids of a list of tokens; None for unknown ones."""
+        """The id of a token, or the ids of a list of tokens. Unknown ones have the id of
+        `unk_token`, or None if the model has no such token."""
+        if tokens is None:
+            return None
+        unknown = self.unk_token_id
         if isinstance(tokens, str):
-            return self._token_to_id.get(tokens)
-        return list(map(self._token_to_id.get, tokens))
+            i = self._id(tokens)
+            return unknown if i is None else i
+        table = self._token_to_id
+        return [table.get(t, unknown) for t in tokens]
 
     def tokenize(self, text, add_special_tokens=False):
         """Split a text into tokens, in the vocabulary's own spelling (`Ġworld`)."""
@@ -580,8 +597,6 @@ class AutoTokenizer:
 
     def _apply_post(self, ids_a, ids_b=None):
         """Add special tokens per the model's post_processor. Returns (ids, type_ids)."""
-        if self._post is None:
-            return ids_a + (ids_b or []), [0] * len(ids_a) + [1] * len(ids_b or [])
         # find the processor that actually adds specials
         for p in self._post_processors():
             t = p.get("type")
@@ -622,17 +637,17 @@ class AutoTokenizer:
                 ids = [clsid] + ids_a + [sepid] + ids_b + [sepid]
                 types = [0] * (len(ids_a) + 2) + [1] * (len(ids_b) + 1)
                 return ids, types
-        # ByteLevel / none post_processor: no template specials, but many models
-        # (Llama/DeepSeek style) add BOS/EOS via the `add_bos_token`/`add_eos_token`
-        # config flags instead. Apply those here (single sequence only).
-        ids = list(ids_a)
-        if ids_b is None:
-            if self.add_bos_token and self.bos_token_id is not None:
-                ids = [self.bos_token_id] + ids
-            if self.add_eos_token and self.eos_token_id is not None:
-                ids = ids + [self.eos_token_id]
-            return ids, [0] * len(ids)
-        return ids + ids_b, [0] * len(ids_a) + [1] * len(ids_b)
+        # No template in the tokenizer.json: some models (DeepSeek) ask for BOS and EOS around
+        # each text with `add_bos_token` and `add_eos_token` in their config.
+        start, end = self._start_and_end
+        bos = [self.bos_token_id] if start and self.bos_token_id is not None else []
+        eos = [self.eos_token_id] if end and self.eos_token_id is not None else []
+        ids = bos + list(ids_a) + eos
+        types = [0] * len(ids)
+        if ids_b is not None:
+            ids += bos + list(ids_b) + eos
+            types += [1] * (len(ids) - len(types))
+        return ids, types
 
     def _post_processors(self):
         pp = self._post or {}
@@ -658,7 +673,7 @@ class AutoTokenizer:
         """
         if padding or truncation or max_length is not None or return_tensors or ignored:
             if ignored:
-                _warn_ignored(ignored)
+                _not_here(ignored)
             return self(text, text_pair, add_special_tokens, padding, truncation, max_length,
                         return_tensors, return_attention_mask=False)["input_ids"]
         if text_pair is None:
@@ -741,7 +756,7 @@ class AutoTokenizer:
         """Whisper: ids of the 1,501 timestamp tokens, `<|0.00|>` to `<|30.00|>`."""
         if not self._is_whisper:
             raise AttributeError("timestamp_ids is only defined for Whisper tokenizers")
-        return [self._id("<|%.2f|>" % (i * time_precision)) for i in range(1501)]
+        return self.convert_tokens_to_ids(["<|%.2f|>" % (i * time_precision) for i in range(1501)])
 
     def normalize(self, text):
         """Whisper: OpenAI's normalization of English text, for word error rates."""
@@ -753,6 +768,15 @@ class AutoTokenizer:
         """Whisper: OpenAI's normalization for other languages, for word error rates."""
         from . import _whisper as _wh
         return _wh.basic_normalize(text, remove_diacritics=remove_diacritics)
+
+    def _cleaner(self, normalize, basic_normalize, remove_diacritics):
+        """What `decode` does to a text for these options, or None. It gets the text with its
+        timestamps, and takes them out like everything else in brackets (as transformers does)."""
+        if normalize:
+            return self.normalize
+        if basic_normalize:
+            return functools.partial(self.basic_normalize, remove_diacritics=remove_diacritics)
+        return None
 
     # ---- decode -------------------------------------------------------------
     def decode(self, ids, skip_special_tokens=False, decode_with_timestamps=False,
@@ -784,15 +808,13 @@ class AutoTokenizer:
                 ids = ids[0]
         elif not isinstance(ids, list):
             ids = self._int_list(ids)
+        clean = None if decode_with_timestamps else self._cleaner(normalize, basic_normalize, remove_diacritics)
         text = self._core.decode(
-            ids, bool(skip_special_tokens), bool(decode_with_timestamps),
+            ids, bool(skip_special_tokens), bool(decode_with_timestamps) or clean is not None,
             float(time_precision), int(segment_size),
         )
-        if not decode_with_timestamps:
-            if normalize:
-                text = self.normalize(text)
-            elif basic_normalize:
-                text = self.basic_normalize(text, remove_diacritics=remove_diacritics)
+        if clean is not None:
+            text = clean(text)
         if output_offsets and self._is_whisper and self._whisper_ts_begin is not None:
             from . import _whisper as _wh
             id_list = ids.tolist() if hasattr(ids, "tolist") else ids
@@ -829,15 +851,13 @@ class AutoTokenizer:
                     s = s.tolist() if hasattr(s, "tolist") else self._int_list(s)
                 rows.append(s)
             sequences = rows
+        clean = None if decode_with_timestamps else self._cleaner(normalize, basic_normalize, remove_diacritics)
         texts = self._core.decode_batch(
-            sequences, 0, bool(skip_special_tokens), bool(decode_with_timestamps),
+            sequences, 0, bool(skip_special_tokens), bool(decode_with_timestamps) or clean is not None,
             float(time_precision), int(segment_size),
         )
-        if not decode_with_timestamps:
-            if normalize:
-                texts = [self.normalize(t) for t in texts]
-            elif basic_normalize:
-                texts = [self.basic_normalize(t, remove_diacritics=remove_diacritics) for t in texts]
+        if clean is not None:
+            texts = list(map(clean, texts))
         if output_offsets and self._is_whisper and self._whisper_ts_begin is not None:
             from . import _whisper as _wh
             seq_lists = sequences.tolist() if hasattr(sequences, "tolist") else sequences
@@ -962,9 +982,38 @@ class AutoTokenizer:
             self._ps_exact = out.count(sentinel) == 1
         else:
             ps = ([], [])
-            self._ps_exact = self._post is None
+            self._ps_exact = False
         self._ps_cache = ps
         return ps
+
+    @property
+    def add_bos_token(self):
+        """Whether each text gets the BOS token before it. It can be changed:
+        `tok.add_bos_token = False`."""
+        return self.bos_token_id in self._post_prefix_suffix()[0]
+
+    @add_bos_token.setter
+    def add_bos_token(self, value):
+        self._put_around(bool(value), self.add_eos_token)
+
+    @property
+    def add_eos_token(self):
+        """Whether each text gets the EOS token after it. It can be changed:
+        `tok.add_eos_token = True`."""
+        return self.eos_token_id in self._post_prefix_suffix()[1]
+
+    @add_eos_token.setter
+    def add_eos_token(self, value):
+        self._put_around(self.add_bos_token, bool(value))
+
+    def _put_around(self, bos, eos):
+        prefix, suffix = self._post_prefix_suffix()
+        if prefix not in ([], [self.bos_token_id]) or suffix not in ([], [self.eos_token_id]):
+            raise ValueError("this tokenizer puts other special tokens around a text than BOS and EOS")
+        if (bos and self.bos_token_id is None) or (eos and self.eos_token_id is None):
+            raise ValueError(f"this tokenizer has no {'BOS' if bos and self.bos_token_id is None else 'EOS'} token")
+        self._post, self._start_and_end = None, (bos, eos)
+        self._ps_cache = self._pair_cache = None
 
     def _pair_frame(self):
         """What the post-processor adds to two texts: the ids before, between and
@@ -1000,6 +1049,10 @@ class AutoTokenizer:
             max_length = self.model_max_length
             if max_length is None:  # no limit: nothing to cut, nothing to fill up to
                 return padding is True, False, None
+        if max_length is not None and max_length < 0:
+            raise ValueError(f"max_length={max_length}: use 0 or more")
+        if max_length == 0 and padding == "max_length":
+            padding = False  # nothing to fill up
         return padding, truncation, max_length
 
     def __call__(self, text, text_pair=None, add_special_tokens=True, padding=False,
@@ -1007,9 +1060,9 @@ class AutoTokenizer:
                  return_attention_mask=True, return_token_type_ids=False,
                  padding_side=None, pad_to_multiple_of=None, **ignored):
         """Encode one text or a batch, as models take it: a dict with `input_ids` and
-        `attention_mask`.
+        `attention_mask`, which are attributes as well.
 
-            tok("Hello world")
+            tok("Hello world").input_ids
             tok(texts, padding=True, truncation=True, max_length=512, return_tensors="pt")
 
         - `text_pair`: second text(s), for models that take two.
@@ -1025,11 +1078,11 @@ class AutoTokenizer:
           Rows of an array have one length, so they are always filled up.
 
         Names and results are those of transformers. An option of transformers that is
-        not listed here (`return_offsets_mapping`, `stride`, ...) has no effect; a
-        warning says so.
+        not listed here (`return_offsets_mapping`, `stride`, ...) has no effect, and a
+        warning says so; one that changes the ids (`split_special_tokens`) is an error.
         """
         if ignored:
-            _warn_ignored(ignored)
+            _not_here(ignored)
         if padding or truncation or max_length is not None:
             padding, truncation, max_length = self._limits(padding, truncation, max_length)
             if truncation == "only_first" and text_pair is None:
@@ -1044,8 +1097,8 @@ class AutoTokenizer:
                 budget = max(0, max_length - len(prefix) - len(suffix)) if truncation else None
                 if return_attention_mask:
                     ids, mask = self._core.encode_special_row(text, prefix, suffix, budget, cut_left, True)
-                    return {"input_ids": ids, "attention_mask": mask}
-                return {"input_ids": self._core.encode_special_row(text, prefix, suffix, budget, cut_left, False)[0]}
+                    return _Batch({"input_ids": ids, "attention_mask": mask})
+                return _Batch({"input_ids": self._core.encode_special_row(text, prefix, suffix, budget, cut_left, False)[0]})
 
         if return_tensors is not None and return_tensors not in ("np", "pt"):
             raise ValueError(f"return_tensors={return_tensors!r}: use None (lists), 'np' or 'pt'")
@@ -1104,13 +1157,15 @@ class AutoTokenizer:
                 del out["attention_mask"]
             if not return_token_type_ids:
                 del out["token_type_ids"]
+        if return_token_type_ids and return_attention_mask:
+            out["attention_mask"] = out.pop("attention_mask")  # last, as in transformers
 
         if return_tensors == "pt":
             import torch
-            return {k: torch.as_tensor(v) for k, v in out.items()}
+            return _Batch({k: torch.as_tensor(v) for k, v in out.items()})
         if single and not matrix:
-            return {k: v[0] for k, v in out.items()}
-        return out
+            return _Batch({k: v[0] for k, v in out.items()})
+        return _Batch(out)
 
     def _call_general(self, texts, pairs, add_special_tokens, padding, truncation, max_length, pad_id, pad_left,
                       multiple, matrix):
@@ -1173,364 +1228,81 @@ class AutoTokenizer:
             out = {k: np.array(v, dtype=np.int64).reshape(len(v), len(v[0]) if v else 0) for k, v in out.items()}
         return out
 
-    # ---- chat templates (Jinja2) -------------------------------------------
-    def _chat_template_str(self, tools=None):
-        """chat_template may be a string or a list of {name, template} dicts
-        (e.g. `default` + `tool_use`); pick the right one."""
-        ct = self.chat_template
-        if isinstance(ct, list):
-            by = {d.get("name"): d.get("template") for d in ct}
-            if tools and "tool_use" in by:
-                return by["tool_use"]
-            return by.get("default") or next(iter(by.values()), None)
-        return ct
-
-    def _compiled_template(self, tmpl_str):
-        """Compile (and cache) a Jinja2 chat template once — recompiling per call
-        was costing ~7 ms and dominated apply_chat_template."""
-        cache = self.__dict__.setdefault("_jinja_cache", {})
-        tmpl = cache.get(tmpl_str)
-        if tmpl is not None:
-            return tmpl
-        import jinja2
-        from jinja2.sandbox import ImmutableSandboxedEnvironment
-        env = self.__dict__.get("_jinja_env")
-        if env is None:
-            def raise_exception(msg):
-                raise jinja2.exceptions.TemplateError(msg)
-            env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-            env.filters["tojson"] = lambda x, **k: json.dumps(x, ensure_ascii=False)
-            env.globals["raise_exception"] = raise_exception
-            self._jinja_env = env
-        tmpl = env.from_string(tmpl_str)
-        cache[tmpl_str] = tmpl
-        return tmpl
-
-    def _fast_chat_compiler(self, tmpl_str):
-        """Self-deriving, Jinja-verified transition-graph renderer for role-based
-        chat templates (ChatML/Qwen, Llama-3, Phi-3.5, SmolLM2, Mistral, Gemma, ...).
-
-        Learns `(start[role], trans[(prev, cur)], end[(last, add_gen)])` directly
-        from Jinja2 probe renders and exhaustively cross-checks against Jinja2 on
-        multi-turn, whitespace-padded, and empty-content conversations. Returns a
-        fast renderer `(messages, add_gen) -> str | None` (returning None to fall
-        back to Jinja2 on any unusual input) or None if the template is dynamic.
-        """
-        cache = self.__dict__.setdefault("_fast_chat_cache", {})
-        if tmpl_str in cache:
-            return cache[tmpl_str]
-
-        # Bail immediately if template uses time/random/string-mutating filters or
-        # reasoning/thinking switches that could depend on message content.
-        bad_markers = (
-            "strftime", "now(", "date_string", ".strip(", ".lstrip(", ".rstrip(",
-            ".replace(", ".split(", ".lower(", ".upper(", "think", "reasoning",
-        )
-        low = tmpl_str.lower()
-        if any(m in low for m in bad_markers):
-            cache[tmpl_str] = None
-            return None
-
-        tmpl = self._compiled_template(tmpl_str)
-        bos = self.bos_token or ""
-        eos = self.eos_token or ""
-        unk = self.unk_token or ""
-        pad = self.pad_token or ""
-
-        def jrender(msgs, add_gen=False):
-            return tmpl.render(
-                messages=msgs, tools=None, add_generation_prompt=add_gen,
-                bos_token=bos, eos_token=eos, unk_token=unk, pad_token=pad,
-            )
-
-        def split_sentinels(s, sents):
-            parts = []
-            pos = 0
-            for tok in sents:
-                idx = s.find(tok, pos)
-                if idx < 0 or s.find(tok, idx + len(tok)) >= 0:
-                    return None
-                parts.append(s[pos:idx])
-                pos = idx + len(tok)
-            parts.append(s[pos:])
-            return parts
-
-        S0, U1, A1, U2, A2 = "__TTS0__", "__TTU1__", "__TTA1__", "__TTU2__", "__TTA2__"
-        try:
-            r_suau = jrender([
-                {"role": "system", "content": S0},
-                {"role": "user", "content": U1},
-                {"role": "assistant", "content": A1},
-                {"role": "user", "content": U2},
-            ], False)
-            r_uau = jrender([
-                {"role": "user", "content": U1},
-                {"role": "assistant", "content": A1},
-                {"role": "user", "content": U2},
-            ], False)
-            r_sua = jrender([
-                {"role": "system", "content": S0},
-                {"role": "user", "content": U1},
-                {"role": "assistant", "content": A1},
-            ], False)
-            r_suau_g = jrender([
-                {"role": "system", "content": S0},
-                {"role": "user", "content": U1},
-                {"role": "assistant", "content": A1},
-                {"role": "user", "content": U2},
-            ], True)
-            r_sua_g = jrender([
-                {"role": "system", "content": S0},
-                {"role": "user", "content": U1},
-                {"role": "assistant", "content": A1},
-            ], True)
-        except Exception:
-            cache[tmpl_str] = None
-            return None
-
-        p_suau = split_sentinels(r_suau, (S0, U1, A1, U2))
-        p_uau = split_sentinels(r_uau, (U1, A1, U2))
-        p_sua = split_sentinels(r_sua, (S0, U1, A1))
-        p_suau_g = split_sentinels(r_suau_g, (S0, U1, A1, U2))
-        p_sua_g = split_sentinels(r_sua_g, (S0, U1, A1))
-        if not (p_suau and p_uau and p_sua and p_suau_g and p_sua_g):
-            cache[tmpl_str] = None
-            return None
-
-        start = {"system": p_suau[0], "user": p_uau[0]}
-        trans = {
-            ("system", "user"): p_suau[1],
-            ("user", "assistant"): p_suau[2],
-            ("assistant", "user"): p_suau[3],
-        }
-        end = {
-            ("user", False): p_suau[4],
-            ("user", True): p_suau_g[4],
-            ("assistant", False): p_sua[3],
-            ("assistant", True): p_sua_g[3],
-        }
-
-        # Optional consecutive same-role transitions (user->user, assistant->assistant)
-        for rname, s1, s2 in (("user", U1, U2), ("assistant", A1, A2)):
-            try:
-                base_msgs = [{"role": "user", "content": U1}] if rname == "assistant" else []
-                probe = base_msgs + [{"role": rname, "content": s1}, {"role": rname, "content": s2}]
-                sents = ([U1] if rname == "assistant" else []) + [s1, s2]
-                rp = split_sentinels(jrender(probe, False), sents)
-                if rp is not None:
-                    trans[(rname, rname)] = rp[-2]
-            except Exception:
-                pass
-
-        def render_graph(msgs, add_gen):
-            m0 = msgs[0]
-            r0 = m0["role"]
-            st = start.get(r0)
-            if st is None:
-                return None
-            out = [st, m0["content"]]
-            prev = r0
-            for m in msgs[1:]:
-                role = m["role"]
-                tr = trans.get((prev, role))
-                if tr is None:
-                    return None
-                out.append(tr)
-                out.append(m["content"])
-                prev = role
-            en = end.get((prev, add_gen))
-            if en is None:
-                return None
-            out.append(en)
-            return "".join(out)
-
-        # Exhaustive differential verification against Jinja2 across shapes & edge content.
-        probes = [
-            [{"role": "user", "content": "hi"}],
-            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
-            [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}],
-            [{"role": "system", "content": "sys"}, {"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}],
-            [
-                {"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"},
-                {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2"},
-                {"role": "user", "content": "q3"},
-            ],
-            [
-                {"role": "system", "content": "  keep spaces \n "},
-                {"role": "user", "content": "\n  keep spaces  \t"},
-                {"role": "assistant", "content": "  reply \n"},
-            ],
-        ]
-        for pm in probes:
-            for ag in (False, True):
-                try:
-                    expected = jrender(pm, ag)
-                except Exception:
-                    cache[tmpl_str] = None
-                    return None
-                got = render_graph(pm, ag)
-                if got != expected:
-                    cache[tmpl_str] = None
-                    return None
-
-        # Check whether empty string contents also match (e.g. Phi-3.5 omits empty system).
-        allow_empty = True
-        try:
-            empty_probe = [
-                {"role": "system", "content": ""},
-                {"role": "user", "content": ""},
-                {"role": "assistant", "content": ""},
-            ]
-            if render_graph(empty_probe, False) != jrender(empty_probe, False):
-                allow_empty = False
-        except Exception:
-            allow_empty = False
-
-        # Build the ultra-fast inline closure for verified plain conversations.
-        _start, _trans, _end = start, trans, end
-        _allow_empty = allow_empty
-
-        def fast_render(msgs, add_gen):
-            n = len(msgs)
-            if n == 0:
-                return None
-            m0 = msgs[0]
-            if type(m0) is not dict or len(m0) != 2:
-                return None
-            r0 = m0.get("role")
-            c0 = m0.get("content")
-            if type(c0) is not str or (not _allow_empty and not c0):
-                return None
-            st = _start.get(r0)
-            if st is None:
-                return None
-            if n == 1:
-                en = _end.get((r0, add_gen))
-                return (st + c0 + en) if en is not None else None
-            out = [st, c0]
-            prev = r0
-            for i in range(1, n):
-                m = msgs[i]
-                if type(m) is not dict or len(m) != 2:
-                    return None
-                role = m.get("role")
-                c = m.get("content")
-                if type(c) is not str or (not _allow_empty and not c):
-                    return None
-                tr = _trans.get((prev, role))
-                if tr is None:
-                    return None
-                out.append(tr)
-                out.append(c)
-                prev = role
-            en = _end.get((prev, add_gen))
-            if en is None:
-                return None
-            out.append(en)
-            return "".join(out)
-
-        cache[tmpl_str] = fast_render
-        return fast_render
+    # ---- chat templates -----------------------------------------------------
+    def get_chat_template(self, chat_template=None, tools=None):
+        """The chat template as text: the model's own one, or `chat_template`, which may
+        also be the name of one if the model has several."""
+        own = self.chat_template
+        if isinstance(own, list):
+            own = {t["name"]: t["template"] for t in own}
+        if isinstance(own, dict):
+            name = chat_template
+            if name is None:
+                name = "tool_use" if tools is not None and "tool_use" in own else "default"
+                if name not in own:
+                    raise ValueError(f"this model has several chat templates and no default: name one of {sorted(own)}")
+            return own.get(name, chat_template)
+        if not (chat_template or own):
+            raise ValueError("this tokenizer has no chat_template")
+        return chat_template or own
 
     def apply_chat_template(self, conversation, tools=None, add_generation_prompt=False,
                             tokenize=True, padding=False, truncation=False, max_length=None,
-                            return_tensors=None, return_dict=True, **kwargs):
+                            return_tensors=None, return_dict=True, documents=None, chat_template=None,
+                            continue_final_message=False, tokenizer_kwargs=None, **kwargs):
         """Turn a conversation (or a batch of them) into the model's input, with the
         chat template that comes with the model.
 
             messages = [{"role": "user", "content": "Hi!"}]
             tok.apply_chat_template(messages, add_generation_prompt=True)
 
-        - `tools`: tool definitions, for templates that support them.
         - `add_generation_prompt`: end with the start of the assistant's answer.
+        - `continue_final_message`: leave the last message open, so that the model goes
+          on with it.
+        - `tools`: JSON schemas, or functions with type hints and a docstring (these need
+          `transformers`). `documents`: dicts with a title and a text. Both are for
+          templates that support them.
+        - `chat_template`: another template, or the name of one if the model has several.
         - `tokenize=False` returns the text instead of ids.
         - `return_dict=False` returns only the ids, without the attention mask.
-        - `padding`, `truncation`, `max_length`, `return_tensors`: as in a normal call.
+        - `padding`, `truncation`, `max_length`, `return_tensors`: as in a normal call;
+          `tokenizer_kwargs` has more options for it.
 
         All other keywords are passed on to the template (`enable_thinking=False`).
         Needs `jinja2`.
         """
-        tmpl_str = self._chat_template_str(tools)
-        if not tmpl_str:
-            raise ValueError("this tokenizer has no chat_template")
-
-        is_batch = isinstance(conversation, (list, tuple)) and len(conversation) > 0 and isinstance(conversation[0], (list, tuple))
-        add_gen = bool(add_generation_prompt)
-        fast = self._fast_chat_compiler(tmpl_str) if (tools is None and not kwargs) else None
-
-        def render_one(conv):
-            if fast is not None:
-                res = fast(conv, add_gen)
-                if res is not None:
-                    return res
-            template = self._compiled_template(tmpl_str)
-            return template.render(
-                messages=conv, tools=tools,
-                add_generation_prompt=add_gen,
-                bos_token=self.bos_token or "", eos_token=self.eos_token or "",
-                unk_token=self.unk_token or "", pad_token=self.pad_token or "",
-                **kwargs,
-            )
-
-        if is_batch:
-            rendered = [render_one(c) for c in conversation]
-            if not tokenize:
-                return rendered
-            # Chat templates already embed their special tokens -> add_special_tokens=False.
-            out = self(
-                rendered,
-                add_special_tokens=False,
-                padding=padding,
-                truncation=truncation,
-                max_length=max_length,
-                return_tensors=return_tensors,
-                return_attention_mask=return_dict,
-            )
-            if return_dict:
-                return _ChatDict(out)
-            return out["input_ids"]
-
-        rendered = render_one(conversation)
+        if kwargs or "sanitize_control_tokens" in self._cfg:
+            mask = kwargs.pop("return_assistant_tokens_mask", False)
+            if kwargs.pop("sanitize_control_tokens", tokenize and self._cfg.get("sanitize_control_tokens")) or mask:
+                raise ValueError("tuetoken.AutoTokenizer has no return_assistant_tokens_mask and no "
+                                 "sanitize_control_tokens. The tokenizers of transformers support them, also when "
+                                 "tuetoken.patch_transformers() makes them faster.")
+        template = self.get_chat_template(chat_template, tools)
+        tokens = (self.bos_token, self.eos_token, self.unk_token, self.sep_token, self.pad_token, self.cls_token,
+                  self.mask_token)
+        prompt, fast = bool(add_generation_prompt), None
+        if tools is None and documents is None and not continue_final_message and not kwargs:
+            fast = _chat.learn(template, tokens)
+        batch = isinstance(conversation, (list, tuple)) and len(conversation) > 0 and (
+            isinstance(conversation[0], (list, tuple)) or hasattr(conversation[0], "messages"))
+        texts = []
+        for chat in conversation if batch else [conversation]:
+            text = None if fast is None else fast(chat, prompt)
+            if text is None:
+                text = _chat.render(template, tokens, chat, tools, documents, prompt, continue_final_message, kwargs)
+            texts.append(text)
+        texts = texts if batch else texts[0]
         if not tokenize:
-            return rendered
-
-        # Fast path for the common single-conversation call (no padding/truncation).
-        if not padding and not truncation:
-            ids = self._core.encode_special(rendered)
-            if return_tensors not in ("np", "pt"):
-                if return_dict:
-                    return _ChatDict(input_ids=ids, attention_mask=[1] * len(ids))
-                return ids
-            import numpy as np
-            arr = np.array([ids])               # batch-of-1, shape [1, len]
-            if return_tensors == "pt":
-                import torch
-                t_ids = torch.as_tensor(arr)
-                if return_dict:
-                    return _ChatDict(input_ids=t_ids, attention_mask=torch.ones_like(t_ids))
-                return t_ids
-            if return_dict:
-                return _ChatDict(input_ids=arr, attention_mask=np.ones_like(arr))
-            return arr
-
-        out = self(
-            [rendered],
-            add_special_tokens=False,
-            padding=padding,
-            truncation=truncation,
-            max_length=max_length,
-            return_tensors=return_tensors,
-            return_attention_mask=return_dict,
-        )
-        if return_tensors not in ("np", "pt"):
-            out = {k: v[0] for k, v in out.items()}
-        if return_dict:
-            return _ChatDict(out)
-        return out["input_ids"]
+            return texts
+        # (the template has put in the special tokens)
+        options = dict(tokenizer_kwargs) if tokenizer_kwargs else {}
+        mask = options.pop("return_attention_mask", True) if options else True
+        out = self(texts, None, False, padding, truncation, max_length, return_tensors, mask and return_dict, **options)
+        return out if return_dict else out["input_ids"]
 
     def _restore_core_state(self):
-        """Re-register special tokens and Whisper decode markers on `self._core`
-        after unpickling (the Rust `_Core` reconstructs from tokenizer.json only)."""
+        """After unpickling: tell the core again which tokens are special. It only knows
+        what is in the tokenizer.json."""
         scheme = getattr(self, "_special_scheme", None)
         if scheme is None:
             scheme = {"none": 0, "always": 1, "first": 2, "never": 3}.get(
@@ -1555,14 +1327,23 @@ class AutoTokenizer:
                 sot = int(self._added_content_to_id.get("<|startoftranscript|>", 0xFFFF_FFFF))
             self._core.set_whisper_decode(self._whisper_ts_begin, sop, sot)
 
+    def _variant(self, **changes):
+        """The same tokenizer with other attributes. Both share the core."""
+        new = object.__new__(type(self))
+        new.__dict__.update(self.__dict__)
+        new.__dict__.update(changes)
+        if "_post" in changes:
+            for name in ("_ps_cache", "_ps_exact", "_pair_cache"):
+                new.__dict__.pop(name, None)
+        return new
+
     def __getstate__(self):
+        # Without what is made on demand: a copy makes it again, and the pickle of a tokenizer
+        # does not depend on what it was used for (`datasets` looks for that).
         state = self.__dict__.copy()
-        # Drop non-pickleable / reconstructible template caches
-        state.pop("_jinja_env", None)
-        state.pop("_jinja_cache", None)
-        state.pop("_fast_chat_cache", None)
-        state.pop("_token_table_cache", None)
-        state.pop("_pair_cache", None)
+        for name in ("_token_table_cache", "_pair_cache", "_ps_cache", "_ps_exact"):
+            state.pop(name, None)
+        state["_id_to_token_cache"] = state["_token_to_id_cache"] = None
         return state
 
     def __setstate__(self, state):
@@ -1570,21 +1351,14 @@ class AutoTokenizer:
         self._restore_core_state()
 
     def __deepcopy__(self, memo):
-        import copy as _copy
-        cls = self.__class__
-        clone = cls.__new__(cls)
-        memo[id(self)] = clone
-        for k, v in self.__dict__.items():
-            if k == "_core":
-                # The Rust core is lock-free and thread-safe; sharing it keeps
-                # special-token state + warm chunk cache intact and avoids
-                # duplicating memory across vLLM TokenizerPool copies.
-                clone.__dict__[k] = v
-            elif k in ("_jinja_env", "_jinja_cache", "_fast_chat_cache", "_token_table_cache", "_pair_cache"):
-                continue
-            else:
-                clone.__dict__[k] = _copy.deepcopy(v, memo)
-        return clone
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        state = self.__getstate__()
+        # Any number of threads can use one core, so the copy shares it: a pool of copies (as in
+        # vLLM) takes no more memory, and all of them know the words that one has seen.
+        core = state.pop("_core")
+        new.__dict__.update(copy.deepcopy(state, memo), _core=core)
+        return new
 
     def __repr__(self):
         return f"AutoTokenizer(vocab_size={self.vocab_size}, core={self._core!r})"
