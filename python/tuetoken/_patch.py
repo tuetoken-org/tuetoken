@@ -30,7 +30,7 @@ import threading
 import weakref
 from typing import Any
 
-from ._auto import AutoTokenizer as _TueAutoTokenizer
+from ._auto import _PADDING, _TRUNCATION, AutoTokenizer as _TueAutoTokenizer
 
 _LOCK = threading.RLock()
 _PATCHED = False
@@ -250,30 +250,18 @@ def _get_live_tue(hf_tok: Any) -> _TueAutoTokenizer | None:
     return tue
 
 
-def _normalize_padding(padding: Any) -> str | bool | None:
-    """Normalize HF PaddingStrategy enum or bool/str to False | True | 'max_length' | None (unsupported)."""
-    if padding is False or padding is None:
-        return False
-    val = getattr(padding, "value", padding)
-    if val is False or val == "do_not_pad":
-        return False
-    if val is True or val == "longest":
-        return True
-    if val == "max_length":
-        return "max_length"
-    return None
-
-
-def _normalize_truncation(truncation: Any) -> bool | None:
-    """Normalize HF TruncationStrategy enum or bool/str to False | True | None (unsupported)."""
-    if truncation is False or truncation is None:
-        return False
-    val = getattr(truncation, "value", truncation)
-    if val is False or val == "do_not_truncate":
-        return False
-    if val is True or val in ("longest_first", "only_first"):
-        return True
-    return None
+def _strategies(padding: Any, truncation: Any, max_length: Any) -> tuple[str | bool | None, bool | None]:
+    """What ``padding`` and ``truncation`` mean to transformers: False, True or
+    ``"max_length"``, and False or True. None is for the values only it handles."""
+    if max_length is not None and padding is False and truncation is None:
+        truncation = True  # `max_length` alone cuts, too
+    try:
+        pad = _PADDING.get(getattr(padding, "value", padding))
+        cut = _TRUNCATION.get(getattr(truncation, "value", truncation))
+    except TypeError:  # not hashable
+        return None, None
+    # one text is all there is on the fast paths, so it is the first one
+    return pad, {"only_first": True, "only_second": None}.get(cut, cut)
 
 
 def _should_cleanup_spaces(hf_tok: Any, clean_up_tokenization_spaces: Any) -> bool:
@@ -417,7 +405,7 @@ def _patch_fast_class(cls: type) -> None:
             and return_tensors is None
             and not kwargs
         ):
-            trunc_norm = _normalize_truncation(truncation)
+            _, trunc_norm = _strategies(False, truncation, max_length)
             if trunc_norm is False:
                 return tue.encode(text, text_pair=text_pair, add_special_tokens=bool(add_special_tokens))
             if trunc_norm is True and text_pair is None:
@@ -476,9 +464,12 @@ def _patch_fast_class(cls: type) -> None:
         **kwargs,
     ):
         tue = _get_live_tue(self)
-        pad_norm = _normalize_padding(padding)
-        trunc_norm = _normalize_truncation(truncation)
+        pad_norm, trunc_norm = _strategies(padding, truncation, max_length)
         rt = getattr(return_tensors, "value", return_tensors)
+        # Rows of different lengths make no array: transformers has its own answers.
+        ragged = rt is not None and not isinstance(text, str) and (
+            pad_norm is False or (pad_norm == "max_length" and not trunc_norm)
+        )
         # transformers >= 5.2x passes sanitize_control_tokens=False from
         # apply_chat_template(tokenize=True); False is a plain call.
         fast_kwargs = not kwargs or (
@@ -493,6 +484,7 @@ def _patch_fast_class(cls: type) -> None:
             and text_pair_target is None
             and pad_norm is not None
             and trunc_norm is not None
+            and not ragged
             and stride == 0
             and not is_split_into_words
             and pad_to_multiple_of is None
@@ -523,7 +515,8 @@ def _patch_fast_class(cls: type) -> None:
                             eff_max = None
 
                     if not (pad_norm == "max_length" and eff_max is None):
-                        tue.padding_side = padding_side or getattr(self, "padding_side", "right")
+                        side = padding_side or getattr(self, "padding_side", "right")
+                        tue.padding_side = side
                         tue.truncation_side = getattr(self, "truncation_side", "right")
                         if self.pad_token is not None:
                             tue.pad_token = self.pad_token
@@ -552,6 +545,7 @@ def _patch_fast_class(cls: type) -> None:
                                 return_tensors=rt,
                                 return_attention_mask=want_mask,
                                 return_token_type_ids=want_types,
+                                padding_side=side,
                             )
                             return BatchEncoding(out)
 

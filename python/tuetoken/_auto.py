@@ -12,6 +12,7 @@ chat-template rendering live here. Parsed from the model's own `tokenizer.json` 
 """
 import json
 import os
+import warnings
 from ._core import Tokenizer as _Core
 
 
@@ -36,6 +37,40 @@ class _ChatDict(dict):
 
 
 _NO_SPECIALS = ([], [])
+
+# `padding` and `truncation` in the spellings of transformers
+_PADDING = {None: False, False: False, "do_not_pad": False, True: True, "longest": True,
+            "max_length": "max_length"}
+_TRUNCATION = {None: False, False: False, "do_not_truncate": False, True: True, "longest_first": True,
+               "only_first": "only_first", "only_second": "only_second"}
+
+
+def _strategy(table, name, value):
+    value = getattr(value, "value", value)  # an enum of transformers
+    try:
+        return table[value]
+    except (KeyError, TypeError):
+        known = ", ".join(repr(k) for k in table if isinstance(k, str))
+        raise ValueError(f"{name}={value!r}: use True, False or one of {known}") from None
+
+
+def _share(first, second, most):
+    """How many of `most` tokens two texts of these lengths keep. As in Hugging Face's
+    tokenizers: only the longer one is cut, unless both have more than half of `most`."""
+    short, long = min(first, second), max(first, second)
+    if 2 * short > most:
+        short, long = most // 2, most - most // 2
+    else:
+        long = min(long, most - short)
+    return (short, long) if first <= second else (long, short)
+
+
+def _warn_ignored(options):
+    """Say it when an option of transformers has no effect here."""
+    names = [k for k, v in options.items() if v and k != "verbose"]
+    if names:
+        warnings.warn(f"tuetoken.AutoTokenizer ignores {', '.join(names)}. The tokenizers of transformers support "
+                      "it, also when tuetoken.patch_transformers() makes them faster.", stacklevel=3)
 
 
 class AutoTokenizer:
@@ -186,12 +221,12 @@ class AutoTokenizer:
         return self._token_table_cache
 
     def warmup(self, texts=None, num_threads=0):
-        """Pre-warm thread pools, Python int table, and (when `texts` is given)
-        populate the shared chunk cache for representative domain text(s).
+        """Do the work of the first calls now, for example before a server starts to
+        answer. Never needed for correct results.
 
-        Passing a small sample (~0.5-5 MB) of your target corpus warms the
-        cache in a few milliseconds so production requests start at full warm
-        throughput (3-5x faster than cold BPE). Returns cached entry count.
+        `warmup()` starts the threads; `warmup(texts)` also learns the words of
+        typical texts (a few MB are plenty), so that the first real calls are as
+        fast as later ones. Returns the number of learned entries.
         """
         return self._core.warmup(texts, num_threads)
 
@@ -199,6 +234,12 @@ class AutoTokenizer:
     def from_file(cls, tokenizer_json, config=None, warmup=None,
                   language=None, task=None, predict_timestamps=None,
                   normalizer_json=None):
+        """Load a `tokenizer.json` from disk.
+
+        `config` is the model's `tokenizer_config.json`, as a path or a dict: it has
+        the names of the special tokens, the chat template and the length limit.
+        `language`, `task` and `predict_timestamps` are for Whisper models.
+        """
         cfg = None
         if isinstance(config, str):
             with open(config, encoding="utf-8") as f:
@@ -255,6 +296,19 @@ class AutoTokenizer:
     def from_pretrained(cls, repo_id, revision=None, warmup=None,
                         language=None, task=None, predict_timestamps=None,
                         local_files_only=False, cache_dir=None, token=None, **_):
+        """Load the tokenizer of a model: a Hugging Face repo id, or a directory.
+
+            tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
+
+        Reads `tokenizer.json`, or `tekken.json`, `tiktoken.model` or `vocab.json` +
+        `merges.txt` if there is no such file, and the special tokens and the chat
+        template next to it. Repos need `huggingface_hub`; `revision`, `cache_dir`,
+        `token` and `local_files_only` are passed on to it. `warmup` may be True or
+        sample texts, see `warmup()`. `language`, `task` and `predict_timestamps` are
+        for Whisper models.
+
+        Raises an error if tuetoken cannot reproduce the tokenizer exactly.
+        """
         extra = dict(language=language, task=task, predict_timestamps=predict_timestamps)
 
         # Fast local-directory loading (zero huggingface_hub / network calls).
@@ -369,12 +423,15 @@ class AutoTokenizer:
 
     # ---- token <-> id helpers ----------------------------------------------
     def get_vocab(self):
+        """The vocabulary as a dict from token to id, added tokens included."""
         return dict(self._token_to_id)
 
     def get_added_vocab(self):
+        """The tokens added to the vocabulary, such as special tokens: token to id."""
         return dict(self._added_content_to_id)
 
     def convert_tokens_to_string(self, tokens):
+        """The text of a list of tokens, as `tokenize` returns them."""
         ids = list(map(self._token_to_id.get, tokens))
         if None in ids:
             ids = [i for i in ids if i is not None]
@@ -382,6 +439,7 @@ class AutoTokenizer:
 
     @property
     def vocab_size(self):
+        """Size of the vocabulary, added tokens included (the same as `len(tok)`)."""
         return self._core.n_vocab
 
     def __len__(self):
@@ -397,29 +455,39 @@ class AutoTokenizer:
 
     @property
     def bos_token_id(self):
+        """Id of the beginning-of-sequence token, or None if the model has none."""
         return self._id(self.bos_token)
 
     @property
     def eos_token_id(self):
+        """Id of the end-of-sequence token, or None if the model has none."""
         return self._id(self.eos_token)
 
     @property
     def pad_token_id(self):
+        """Id of the padding token, or None if the model has none."""
         return self._id(self.pad_token)
 
     @property
     def unk_token_id(self):
+        """Id of the unknown token, or None if the model has none."""
         return self._id(self.unk_token)
 
     @property
     def all_special_ids(self):
+        """Ids of all special tokens, in ascending order."""
         return sorted(self._special_ids)
 
     @property
     def all_special_tokens(self):
+        """All special tokens, in the order of their ids."""
         return [self._fast_id_to_token[i] for i in sorted(self._special_ids)]
 
     def convert_ids_to_tokens(self, ids, skip_special_tokens=False):
+        """The token of an id, or the tokens of a list of ids; None for unknown ids.
+
+        These are the vocabulary's own spellings (`Ġworld`); for text use `decode`.
+        """
         if isinstance(ids, int):
             return self._id_to_token.get(ids)
         if type(ids) is list:
@@ -437,11 +505,13 @@ class AutoTokenizer:
         return out
 
     def convert_tokens_to_ids(self, tokens):
+        """The id of a token, or the ids of a list of tokens; None for unknown ones."""
         if isinstance(tokens, str):
             return self._token_to_id.get(tokens)
         return list(map(self._token_to_id.get, tokens))
 
     def tokenize(self, text, add_special_tokens=False):
+        """Split a text into tokens, in the vocabulary's own spelling (`Ġworld`)."""
         return self.convert_ids_to_tokens(self.encode(text, add_special_tokens=add_special_tokens))
 
     # ---- core encode (special-token aware) ----------------------------------
@@ -468,13 +538,10 @@ class AutoTokenizer:
 
     def _apply_post(self, ids_a, ids_b=None):
         """Add special tokens per the model's post_processor. Returns (ids, type_ids)."""
-        pp = self._post
-        if pp is None:
-            ids = ids_a + (ids_b or [])
-            return ids, [0] * len(ids)
-        procs = pp.get("processors", [pp]) if pp.get("type") == "Sequence" else [pp]
+        if self._post is None:
+            return ids_a + (ids_b or []), [0] * len(ids_a) + [1] * len(ids_b or [])
         # find the processor that actually adds specials
-        for p in procs:
+        for p in self._post_processors():
             t = p.get("type")
             if t == "TemplateProcessing":
                 tmpl = p.get("pair" if ids_b is not None else "single", [])
@@ -522,11 +589,36 @@ class AutoTokenizer:
                 ids = [self.bos_token_id] + ids
             if self.add_eos_token and self.eos_token_id is not None:
                 ids = ids + [self.eos_token_id]
-        else:
-            ids = ids + ids_b
-        return ids, [0] * len(ids)
+            return ids, [0] * len(ids)
+        return ids + ids_b, [0] * len(ids_a) + [1] * len(ids_b)
 
-    def encode(self, text, text_pair=None, add_special_tokens=True):
+    def _post_processors(self):
+        pp = self._post or {}
+        return pp.get("processors", []) if pp.get("type") == "Sequence" else [pp]
+
+    def _pair_kinds(self):
+        """The type ids of a first and a second text, without special tokens."""
+        for p in self._post_processors():
+            if p.get("type") == "TemplateProcessing":
+                kinds = {q["Sequence"]["id"]: q["Sequence"].get("type_id", 0) for q in p.get("pair", []) if "Sequence" in q}
+                return [kinds.get("A", 0), kinds.get("B", 1)]
+            if p.get("type") == "RobertaProcessing":
+                return [0, 0]
+        return [0, 1]
+
+    def encode(self, text, text_pair=None, add_special_tokens=True, padding=False,
+               truncation=None, max_length=None, return_tensors=None, **ignored):
+        """The token ids of a text, or of two texts that belong together.
+
+        Special tokens in the text are recognized. `add_special_tokens` also adds the
+        ones the model expects around a text (BOS, EOS), if there are any. The other
+        options are those of a normal call, `tok(text)["input_ids"]`.
+        """
+        if padding or truncation or max_length is not None or return_tensors or ignored:
+            if ignored:
+                _warn_ignored(ignored)
+            return self(text, text_pair, add_special_tokens, padding, truncation, max_length,
+                        return_tensors, return_attention_mask=False)["input_ids"]
         if text_pair is None:
             if not add_special_tokens:
                 return self._core.encode_special(text)
@@ -547,6 +639,7 @@ class AutoTokenizer:
     # ---- Whisper helpers (prefix tokens, timestamps, prompts, normalizers) --
     @property
     def prefix_tokens(self):
+        """Whisper: ids that start every sequence (language, task, no timestamps)."""
         if not self._is_whisper:
             raise AttributeError("prefix_tokens is only defined for Whisper tokenizers")
         from . import _whisper as _wh
@@ -555,6 +648,9 @@ class AutoTokenizer:
         )
 
     def set_prefix_tokens(self, language=None, task=None, predict_timestamps=None):
+        """Whisper: set the language ("german" or "de"), the task ("transcribe" or
+        "translate") and whether timestamps are wanted. None leaves a setting as it is.
+        """
         if not self._is_whisper:
             raise AttributeError("set_prefix_tokens is only defined for Whisper tokenizers")
         from . import _whisper as _wh
@@ -572,11 +668,13 @@ class AutoTokenizer:
         self.__dict__.pop("_ps_exact", None)
 
     def get_decoder_prompt_ids(self, task=None, language=None, no_timestamps=True):
+        """Whisper: `(position, id)` of the tokens the decoder has to start with."""
         self.set_prefix_tokens(task=task, language=language, predict_timestamps=not no_timestamps)
         forced = self.prefix_tokens[1:]
         return [(rank + 1, tok) for rank, tok in enumerate(forced)]
 
     def get_prompt_ids(self, text, return_tensors="np"):
+        """Whisper: ids of a prompt that gives the model context (names, spelling)."""
         if not self._is_whisper:
             raise AttributeError("get_prompt_ids is only defined for Whisper tokenizers")
         sop_id = self._added_content_to_id["<|startofprev|>"]
@@ -598,16 +696,19 @@ class AutoTokenizer:
         return ids
 
     def timestamp_ids(self, time_precision=0.02):
+        """Whisper: ids of the 1,501 timestamp tokens, `<|0.00|>` to `<|30.00|>`."""
         if not self._is_whisper:
             raise AttributeError("timestamp_ids is only defined for Whisper tokenizers")
         return [self._id("<|%.2f|>" % (i * time_precision)) for i in range(1501)]
 
     def normalize(self, text):
+        """Whisper: OpenAI's normalization of English text, for word error rates."""
         from . import _whisper as _wh
         return _wh.english_normalize(text, self._normalizer_json)
 
     @staticmethod
     def basic_normalize(text, remove_diacritics=False):
+        """Whisper: OpenAI's normalization for other languages, for word error rates."""
         from . import _whisper as _wh
         return _wh.basic_normalize(text, remove_diacritics=remove_diacritics)
 
@@ -615,6 +716,13 @@ class AutoTokenizer:
     def decode(self, ids, skip_special_tokens=False, decode_with_timestamps=False,
                output_offsets=False, time_precision=0.02, segment_size=1500,
                normalize=False, basic_normalize=False, remove_diacritics=False, **_):
+        """The text of token ids: a list, an array, a tensor or a single id.
+
+        `skip_special_tokens` leaves special tokens out. The other options are for
+        Whisper models: `decode_with_timestamps` writes timestamps as `<|1.20|>`,
+        `output_offsets` returns a dict with the text and its timed segments, and
+        `normalize` / `basic_normalize` clean the text up for word error rates.
+        """
         if isinstance(ids, int):
             ids = [ids]
         if type(ids) is list and not (decode_with_timestamps or output_offsets or normalize or basic_normalize):
@@ -660,6 +768,7 @@ class AutoTokenizer:
     def batch_decode(self, sequences, skip_special_tokens=False, decode_with_timestamps=False,
                      output_offsets=False, time_precision=0.02, segment_size=1500,
                      normalize=False, basic_normalize=False, remove_diacritics=False, **_):
+        """`decode` for many sequences, in parallel: a list of texts. Same options."""
         if hasattr(sequences, "ndim"):
             if hasattr(sequences, "detach"):
                 sequences = sequences.detach().cpu().numpy()
@@ -702,13 +811,11 @@ class AutoTokenizer:
         return texts
 
     def decode_stream(self, skip_special_tokens=False):
-        """Return an incremental UTF-8-aware `DecodeStream` (`.step(id)`,
-        `.step_many(ids)`, `.flush()`, `.reset()`)."""
+        """A `DecodeStream`: decodes ids one by one while a model generates them."""
         return self._core.decode_stream(bool(skip_special_tokens))
 
     def count_tokens(self, text, add_special_tokens=True):
-        """Fast token count matching `len(self.encode(text, add_special_tokens=...))`
-        without constructing a Python `list[int]`."""
+        """`len(encode(text))`, without building the list."""
         if not add_special_tokens:
             return self._core.count_special_tokens(text)
         prefix, suffix = self._post_prefix_suffix()
@@ -717,8 +824,7 @@ class AutoTokenizer:
         return len(self.encode(text, add_special_tokens=True))
 
     def count_tokens_batch(self, texts, add_special_tokens=True, num_threads=0):
-        """Parallel batch token counts matching `[len(self.encode(t, ...)) for t in texts]`
-        with zero Python `list[int]` boxing."""
+        """`count_tokens` for many texts, in parallel."""
         if not add_special_tokens:
             return self._core.count_special_tokens_batch(texts, int(num_threads))
         prefix, suffix = self._post_prefix_suffix()
@@ -729,19 +835,25 @@ class AutoTokenizer:
         return [len(self.encode(t, add_special_tokens=True)) for t in texts]
 
     def encode_file_to_buffer(self, path, num_threads=0, separator=None, dtype=None):
-        """Zero-copy mmap ordinary-encoding of a file on disk into
-        `{"data": np.ndarray, "offsets": np.ndarray}`."""
+        """Encode a UTF-8 file in parallel, without reading it into Python first.
+
+        Special tokens in the file are read as plain characters. With `separator`
+        the file is split into documents on it. Returns `{"data": ids, "offsets":
+        int64}`; the ids of document `i` are `data[offsets[i]:offsets[i + 1]]`.
+        """
         return self._core.encode_file_to_buffer(path, int(num_threads), separator, dtype)
 
     def count_tokens_file(self, path, num_threads=0, separator=None):
-        """Zero-copy mmap ordinary token count for a file on disk (returns `int`
-        when `separator is None`, or `list[int]` per separated document)."""
+        """Count the tokens of a UTF-8 file, read as `encode_file_to_buffer` does: one
+        int, or with `separator` a list with the count of every document."""
         return self._core.count_tokens_file(path, int(num_threads), separator)
 
     def truncate(self, text, max_tokens, side="right", add_special_tokens=False):
-        """Truncate `text` to fit within `max_tokens` tokens without allocating
-        a Python `list[int]`. When `add_special_tokens=True`, reserves budget for
-        the tokenizer's post-processor prefix/suffix tokens."""
+        """Cut a text to at most `max_tokens` tokens and return what is left of it.
+
+        `side` says where to cut: "right" keeps the beginning, "left" the end.
+        `add_special_tokens=True` leaves room for the tokens that `encode` adds.
+        """
         max_tokens = int(max_tokens)
         if max_tokens < 0:
             raise ValueError("max_tokens must be >= 0")
@@ -762,9 +874,10 @@ class AutoTokenizer:
         return self.decode(sub, skip_special_tokens=True)
 
     def chunk_text(self, text, max_tokens, overlap=0, add_special_tokens=False):
-        """Split `text` into consecutive chunks of at most `max_tokens` tokens
-        each (with `overlap` shared tokens between adjacent chunks) directly in
-        Rust without Python `list[int]` boxing."""
+        """Split a text into pieces of at most `max_tokens` tokens, for example for
+        retrieval. Neighbouring pieces share `overlap` tokens.
+        `add_special_tokens=True` leaves room for the tokens that `encode` adds.
+        """
         max_tokens = int(max_tokens)
         overlap = int(overlap)
         if max_tokens <= 0:
@@ -826,174 +939,191 @@ class AutoTokenizer:
         return self._pair_cache[1]
 
     # ---- __call__ : padding / truncation / tensors --------------------------
+    def _limits(self, padding, truncation, max_length):
+        """`padding`, `truncation` and `max_length` as transformers understands them.
+
+        Returns padding (False, True or "max_length"), truncation (False, True,
+        "only_first" or "only_second"), and a `max_length` if one of the two needs it.
+        """
+        if max_length is not None and padding is False and truncation is None:
+            truncation = True  # `max_length` alone cuts, too
+        padding = _strategy(_PADDING, "padding", padding)
+        truncation = _strategy(_TRUNCATION, "truncation", truncation)
+        if max_length is None and (truncation or padding == "max_length"):
+            max_length = self.model_max_length
+            if max_length is None:  # no limit: nothing to cut, nothing to fill up to
+                return padding is True, False, None
+        return padding, truncation, max_length
+
     def __call__(self, text, text_pair=None, add_special_tokens=True, padding=False,
-                 truncation=False, max_length=None, return_tensors=None,
-                 return_attention_mask=True, return_token_type_ids=False, **_):
+                 truncation=None, max_length=None, return_tensors=None,
+                 return_attention_mask=True, return_token_type_ids=False,
+                 padding_side=None, pad_to_multiple_of=None, **ignored):
+        """Encode one text or a batch, as models take it: a dict with `input_ids` and
+        `attention_mask`.
+
+            tok("Hello world")
+            tok(texts, padding=True, truncation=True, max_length=512, return_tensors="pt")
+
+        - `text_pair`: second text(s), for models that take two.
+        - `padding`: True fills rows up to the longest one, "max_length" to
+          `max_length`. `pad_to_multiple_of` rounds the width up, `padding_side`
+          ("left", "right") is where to fill up if not on the tokenizer's own side.
+        - `truncation`: True cuts rows to `max_length` tokens, special tokens
+          included; of two texts the longer one is cut first ("only_first" and
+          "only_second" cut only that one).
+        - `max_length`: without it, the model's own limit counts
+          (`model_max_length`). Given alone, it cuts like `truncation=True`.
+        - `return_tensors`: None for lists, "np" for NumPy arrays, "pt" for PyTorch.
+          Rows of an array have one length, so they are always filled up.
+
+        Names and results are those of transformers. An option of transformers that is
+        not listed here (`return_offsets_mapping`, `stride`, ...) has no effect; a
+        warning says so.
+        """
+        if ignored:
+            _warn_ignored(ignored)
+        if padding or truncation or max_length is not None:
+            padding, truncation, max_length = self._limits(padding, truncation, max_length)
+            if truncation == "only_first" and text_pair is None:
+                truncation = True
+        cut_left = self.truncation_side == "left"
         single = isinstance(text, str)
-        if single and text_pair is None and return_tensors is None and not padding and not return_token_type_ids:
+        if (single and text_pair is None and return_tensors is None and not padding and not return_token_type_ids
+                and truncation != "only_second"):
             # one text, one row: a single Rust call
             prefix, suffix = (self._ps_cache or self._post_prefix_suffix()) if add_special_tokens else _NO_SPECIALS
             if self._ps_exact or not add_special_tokens:
-                budget = max(0, max_length - len(prefix) - len(suffix)) if truncation and max_length else None
+                budget = max(0, max_length - len(prefix) - len(suffix)) if truncation else None
                 if return_attention_mask:
-                    ids, mask = self._core.encode_special_row(text, prefix, suffix, budget, self.truncation_side == "left", True)
+                    ids, mask = self._core.encode_special_row(text, prefix, suffix, budget, cut_left, True)
                     return {"input_ids": ids, "attention_mask": mask}
-                return {"input_ids": self._core.encode_special_row(text, prefix, suffix, budget, self.truncation_side == "left", False)[0]}
+                return {"input_ids": self._core.encode_special_row(text, prefix, suffix, budget, cut_left, False)[0]}
+
+        if return_tensors is not None and return_tensors not in ("np", "pt"):
+            raise ValueError(f"return_tensors={return_tensors!r}: use None (lists), 'np' or 'pt'")
+        matrix = return_tensors is not None
+        pad_left = (padding_side or self.padding_side) == "left"
+        pad_id = self.pad_token_id or 0
         texts = [text] if single else (text if type(text) is list else list(text))
         pairs = ([text_pair] if single else list(text_pair)) if text_pair is not None else [None] * len(texts)
+        # "only_first", "only_second" and other widths take the general path at the end
+        simple = truncation in (False, None, True) and not (padding and pad_to_multiple_of)
 
-        # All-Rust fast path for the tensor output (single-sequence post-processor):
-        # encode + specials + truncation + padding + mask happen in one Rust pass,
-        # no Python per-row work or int-boxing.
-        if return_tensors in ("np", "pt") and text_pair is None:
-            prefix, suffix = self._post_prefix_suffix() if add_special_tokens else ([], [])
-            if not add_special_tokens or self._ps_exact:
-                d = self._core.encode_special_padded(
-                    texts, prefix, suffix, max_length, self.pad_token_id or 0,
-                    bool(truncation), padding == "max_length",
-                    self.padding_side == "left", self.truncation_side == "left", 0)
-                out = {"input_ids": d["input_ids"]}
-                if return_attention_mask:
-                    out["attention_mask"] = d["attention_mask"]
+        out = None
+        if simple and text_pair is None:
+            prefix, suffix = self._post_prefix_suffix() if add_special_tokens else _NO_SPECIALS
+            exact = not add_special_tokens or self._ps_exact  # special tokens only around the text
+            if exact and matrix and (truncation or padding != "max_length"):
+                # arrays: encoding, special tokens, truncation, padding and mask in one Rust pass
+                out = self._core.encode_special_padded(
+                    texts, prefix, suffix, max_length, pad_id, bool(truncation), padding == "max_length",
+                    pad_left, cut_left, 0)
                 if return_token_type_ids:
                     import numpy as np
-                    out["token_type_ids"] = np.zeros_like(d["input_ids"])
-                if return_tensors == "pt":
-                    import torch
-                    out = {k: torch.as_tensor(v) for k, v in out.items()}
-                return out
-
-        # Two texts per row, and rows filled up in lists: one Rust pass as well.
-        frame = None
-        if text_pair is not None:
-            if len(texts) == len(pairs) and not any(p is None for p in pairs):
-                frame = self._pair_frame() if add_special_tokens else (([], [], []), [0, 0])
-        elif padding:
-            prefix, suffix = self._post_prefix_suffix() if add_special_tokens else ([], [])
-            if not add_special_tokens or self._ps_exact:
-                frame = (prefix, [], suffix), [0] * (len(prefix) + len(suffix) + 2)
-        if frame is not None:
-            parts, kinds = frame
-            matrix = return_tensors in ("np", "pt")
-            budget = max(0, max_length - sum(map(len, parts))) if truncation and max_length else None
-            pad = None
-            if padding:
-                pad = (self.pad_token_id or 0, max_length if padding == "max_length" and max_length else 0,
-                       self.padding_side != "right")
-            rows = self._core.encode_special_rows(
-                texts, pairs if text_pair is not None else None, parts, kinds, budget, self.truncation_side != "right", pad,
-                bool(return_attention_mask), bool(return_token_type_ids), matrix)
-            out = {k: v for k, v in zip(("input_ids", "attention_mask", "token_type_ids"), rows) if v is not None}
-            if return_tensors == "pt":
-                import torch
-                out = {k: torch.as_tensor(v) for k, v in out.items()}
-            elif single and return_tensors is None:
-                out = {k: v[0] for k, v in out.items()}
-            return out
-
-        # Rust fast path for lists (single sequences): encode + specials +
-        # truncation build the rows in one Rust pass; Python only adds masks and
-        # padding. Used only when the post-processor is exactly prefix+content+
-        # suffix (verified with a sentinel); anything else takes the path below.
-        if text_pair is None:
-            prefix, suffix = self._post_prefix_suffix() if add_special_tokens else ([], [])
-            if not add_special_tokens or self._ps_exact:
-                budget = (max(0, max_length - len(prefix) - len(suffix))
-                          if (truncation and max_length) else None)
-                want_mask = bool(return_attention_mask or padding)
-                seqs, masks = self._core.encode_special_post_masked(
-                    texts, list(prefix), list(suffix), budget, self.truncation_side == "left", want_mask, 0)
-                types = [[0] * len(q) for q in seqs] if return_token_type_ids else None
-                if padding:
-                    width = max_length if (padding == "max_length" and max_length) else max((len(q) for q in seqs), default=0)
-                    pid = self.pad_token_id or 0
-                    left = self.padding_side != "right"
-                    for k in range(len(seqs)):
-                        pad = width - len(seqs[k])
-                        if pad > 0:
-                            if left:
-                                seqs[k] = [pid] * pad + seqs[k]
-                                masks[k] = [0] * pad + masks[k]
-                                if types is not None:
-                                    types[k] = [0] * pad + types[k]
-                            else:
-                                seqs[k] = seqs[k] + [pid] * pad
-                                masks[k] = masks[k] + [0] * pad
-                                if types is not None:
-                                    types[k] = types[k] + [0] * pad
-                out = {"input_ids": seqs}
+                    out["token_type_ids"] = np.zeros_like(out["input_ids"])
+                if not return_attention_mask:
+                    del out["attention_mask"]
+            elif exact and not padding and not matrix:
+                # lists of different lengths: one Rust pass
+                budget = max(0, max_length - len(prefix) - len(suffix)) if truncation else None
+                ids, masks = self._core.encode_special_post_masked(
+                    texts, list(prefix), list(suffix), budget, cut_left, bool(return_attention_mask), 0)
+                out = {"input_ids": ids}
                 if return_attention_mask:
                     out["attention_mask"] = masks
                 if return_token_type_ids:
-                    out["token_type_ids"] = types
-                if single and return_tensors is None:
-                    out = {k: v[0] for k, v in out.items()}
-                return out
+                    out["token_type_ids"] = [[0] * len(q) for q in ids]
+        if simple and out is None:
+            # two texts per row, and rows filled up: one Rust pass as well
+            frame = None
+            if text_pair is None:
+                if exact:
+                    frame = (prefix, [], suffix), [0] * (len(prefix) + len(suffix) + 2)
+            elif len(texts) == len(pairs) and not any(p is None for p in pairs):
+                frame = self._pair_frame() if add_special_tokens else (([], [], []), self._pair_kinds())
+            if frame is not None:
+                parts, kinds = frame
+                budget = max(0, max_length - sum(map(len, parts))) if truncation else None
+                pad = (pad_id, max_length if padding == "max_length" else 0, pad_left) if padding or matrix else None
+                rows = self._core.encode_special_rows(
+                    texts, None if text_pair is None else pairs, parts, kinds, budget, cut_left, pad,
+                    bool(return_attention_mask), bool(return_token_type_ids), matrix)
+                out = {k: v for k, v in zip(("input_ids", "attention_mask", "token_type_ids"), rows) if v is not None}
+        if out is None:
+            out = self._call_general(texts, pairs, add_special_tokens, padding, truncation, max_length, pad_id, pad_left,
+                                     pad_to_multiple_of, matrix)
+            if not return_attention_mask:
+                del out["attention_mask"]
+            if not return_token_type_ids:
+                del out["token_type_ids"]
 
-        def _trunc(v, k):
-            if k >= len(v):
-                return v
-            return v[:k] if self.truncation_side == "right" else v[len(v) - k:]
+        if return_tensors == "pt":
+            import torch
+            return {k: torch.as_tensor(v) for k, v in out.items()}
+        if single and not matrix:
+            return {k: v[0] for k, v in out.items()}
+        return out
 
-        # BPE all inputs in ONE parallel Rust pass (instead of a Python loop) — the
-        # cheap post-processing (specials, padding) then runs per row in Python.
-        a_all = self._core.encode_special_batch(texts, 0)
-        has_pairs = any(p is not None for p in pairs)
-        b_all = [self._core.encode_special(p) if p is not None else None for p in pairs] if has_pairs \
-            else [None] * len(texts)
+    def _call_general(self, texts, pairs, add_special_tokens, padding, truncation, max_length, pad_id, pad_left,
+                      multiple, matrix):
+        """Everything the fast paths of `__call__` leave out: texts with and without a
+        second one in the same batch, "only_first" and "only_second", widths that are
+        rounded up, and post-processors that put special tokens into the text."""
+        cut_left = self.truncation_side == "left"
 
-        seqs, types = [], []
-        for a, b in zip(a_all, b_all):
-            # Truncate the CONTENT, reserving room for the special tokens (HF
-            # truncates so the post-processor specials always survive).
-            if truncation and max_length:
-                ns = len(self._apply_post([], [] if b is not None else None)[0]) if add_special_tokens else 0
-                budget = max(0, max_length - ns)
-                if b is None:
-                    a = _trunc(a, budget)
-                else:
-                    while len(a) + len(b) > budget and (a or b):  # longest_first
-                        if len(a) >= len(b) and a:
-                            a = a[:-1] if self.truncation_side == "right" else a[1:]
-                        elif b:
-                            b = b[:-1] if self.truncation_side == "right" else b[1:]
-            if add_special_tokens:
-                ids, ty = self._apply_post(a, b)
-            else:
-                ids = a + (b or [])
-                ty = [0] * len(ids)
-            seqs.append(ids)
-            types.append(ty)
+        def keep(ids, n):
+            return ids if n >= len(ids) else ids[len(ids) - n:] if cut_left else ids[:n]
 
-        masks = [[1] * len(s) for s in seqs]
-        if padding:
-            width = max_length if (padding == "max_length" and max_length) else max((len(s) for s in seqs), default=0)
-            pid = self.pad_token_id or 0
-            for k in range(len(seqs)):
-                pad = width - len(seqs[k])
-                if pad > 0:
-                    if self.padding_side == "right":
-                        seqs[k] = seqs[k] + [pid] * pad
-                        masks[k] = masks[k] + [0] * pad
-                        types[k] = types[k] + [0] * pad
+        if len(texts) != len(pairs):
+            raise ValueError(f"{len(texts)} texts, but {len(pairs)} in text_pair")
+        firsts = self._core.encode_special_batch(texts, 0)
+        seconds = [None if p is None else self._core.encode_special(p) for p in pairs]
+        ids, types = [], []
+        for a, b in zip(firsts, seconds):
+            if truncation:
+                # only the texts are cut: the special tokens around them stay
+                most = max_length
+                if add_special_tokens:
+                    most -= len(self._apply_post([], None if b is None else [])[0])
+                x, y = len(a), len(b or ())
+                if most <= 0:
+                    a, b = [], None if b is None else []
+                elif x + y > most:
+                    if truncation is not True:
+                        target, other = (x, y) if truncation == "only_first" else (y, x)
+                        if target <= x + y - most:
+                            raise ValueError(f"truncation={truncation!r}: that text is too short to cut the row to "
+                                             f"max_length={max_length}")
+                        a, b = (keep(a, most - other), b) if truncation == "only_first" else (a, keep(b, most - other))
+                    elif b is None:
+                        a = keep(a, most)
                     else:
-                        seqs[k] = [pid] * pad + seqs[k]
-                        masks[k] = [0] * pad + masks[k]
-                        types[k] = [0] * pad + types[k]
-
-        out = {"input_ids": seqs}
-        if return_attention_mask:
-            out["attention_mask"] = masks
-        if return_token_type_ids:
-            out["token_type_ids"] = types
-        if single and return_tensors is None:
-            out = {k: v[0] for k, v in out.items()}
-        if return_tensors in ("np", "pt"):
+                        a, b = (keep(t, n) for t, n in zip((a, b), _share(x, y, most)))
+            if add_special_tokens:
+                row, kind = self._apply_post(a, b)
+            else:
+                first, second = (0, 0) if b is None else self._pair_kinds()
+                row, kind = a + (b or []), [first] * len(a) + [second] * len(b or [])
+            ids.append(row)
+            types.append(kind)
+        masks = [[1] * len(r) for r in ids]
+        if padding or matrix:
+            width = max_length if padding == "max_length" else max(map(len, ids), default=0)
+            if padding and multiple:
+                if truncation and max_length % multiple:
+                    raise ValueError(f"max_length={max_length} is not a multiple of pad_to_multiple_of={multiple}")
+                width = -(-width // multiple) * multiple
+            for rows, fill in ((ids, pad_id), (masks, 0), (types, 0)):
+                for k, r in enumerate(rows):
+                    more = [fill] * (width - len(r))
+                    rows[k] = more + r if pad_left else r + more
+        out = {"input_ids": ids, "attention_mask": masks, "token_type_ids": types}
+        if matrix:
+            if len({len(r) for r in ids}) > 1:
+                raise ValueError("rows of different lengths make no array: use padding and truncation")
             import numpy as np
-            out = {k: np.array(v) for k, v in out.items()}
-            if return_tensors == "pt":
-                import torch
-                out = {k: torch.as_tensor(v) for k, v in out.items()}
+            out = {k: np.array(v, dtype=np.int64).reshape(len(v), len(v[0]) if v else 0) for k, v in out.items()}
         return out
 
     # ---- chat templates (Jinja2) -------------------------------------------
@@ -1258,6 +1388,21 @@ class AutoTokenizer:
     def apply_chat_template(self, conversation, tools=None, add_generation_prompt=False,
                             tokenize=True, padding=False, truncation=False, max_length=None,
                             return_tensors=None, return_dict=True, **kwargs):
+        """Turn a conversation (or a batch of them) into the model's input, with the
+        chat template that comes with the model.
+
+            messages = [{"role": "user", "content": "Hi!"}]
+            tok.apply_chat_template(messages, add_generation_prompt=True)
+
+        - `tools`: tool definitions, for templates that support them.
+        - `add_generation_prompt`: end with the start of the assistant's answer.
+        - `tokenize=False` returns the text instead of ids.
+        - `return_dict=False` returns only the ids, without the attention mask.
+        - `padding`, `truncation`, `max_length`, `return_tensors`: as in a normal call.
+
+        All other keywords are passed on to the template (`enable_thinking=False`).
+        Needs `jinja2`.
+        """
         tmpl_str = self._chat_template_str(tools)
         if not tmpl_str:
             raise ValueError("this tokenizer has no chat_template")

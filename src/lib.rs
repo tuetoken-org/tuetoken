@@ -2364,6 +2364,20 @@ fn fold_chunk_into(chunk: &[u8], fold: &CharFold, singleton: &[i32; 256], out: &
     saved
 }
 
+/// Text to token ids and back, for one vocabulary.
+///
+///     Tokenizer("tokenizer.json")                       a file on disk
+///     Tokenizer.from_pretrained("Qwen/Qwen3-8B")        a Hugging Face repo
+///     Tokenizer.from_tiktoken("o200k_base")             an OpenAI encoding
+///
+/// This is the fast core: it reads special tokens in a text (`<|endoftext|>`)
+/// as plain characters, like tiktoken's `encode_ordinary`. For special tokens,
+/// chat templates and padding as in `transformers`, use `AutoTokenizer`.
+///
+/// Any number of threads can share one tokenizer. Long texts and larger batches
+/// are encoded without the GIL, on all cores unless `num_threads` says
+/// otherwise. Words it has seen are remembered (up to `cache_limit_mb`), which
+/// makes later calls faster and never changes a result.
 #[pyclass(module = "tuetoken")]
 struct Tokenizer {
     kind: Pretok,
@@ -2832,6 +2846,17 @@ thread_local! {
 enum TextArg {
     Str(PyText),
     Bytes(pyo3::pybacked::PyBackedBytes),
+}
+
+/// One text where a batch call wants a list of them. PyO3 would say "Can't
+/// extract `str` to `Vec`"; this says what to do.
+fn no_single_text(texts: &Bound<'_, PyAny>) -> PyResult<()> {
+    use pyo3::types::PyByteArray;
+    if texts.is_instance_of::<PyString>() || texts.is_instance_of::<PyBytes>() || texts.is_instance_of::<PyByteArray>() {
+        let kind = texts.get_type().name()?;
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!("expected a list of texts, not a single {kind}: pass [text]")));
+    }
+    Ok(())
 }
 
 // Hand-written instead of `#[derive(FromPyObject)]`: the derive tries `str`
@@ -11807,6 +11832,7 @@ impl Tokenizer {
             c
         } else {
             const FLAT_SERIAL_MAX: usize = 131_072;
+            no_single_text(texts)?;
             let texts: Vec<PyText> = texts.extract()?;
             let wide = wide_texts(py, &texts, num_threads)?;
             let views = text_views(&texts, &wide);
@@ -12051,6 +12077,7 @@ impl Tokenizer {
                 }
             }
         }
+        no_single_text(texts)?;
         let texts: Vec<TextArg> = texts.extract()?;
         let stream_wide = self.stream_wide_ok(separator);
         let wide = if stream_wide { WideCopies::default() } else { wide_args(py, &texts, num_threads)? };
@@ -13031,16 +13058,15 @@ impl Tokenizer {
         )
     }
 
-    /// Optional warmup to eliminate cold-start latency before serving/encoding.
+    /// Do the work of the first calls now, for example before a server starts to
+    /// answer. Never needed for correct results.
     ///
-    /// - `warmup()` (no `texts`): pre-builds the cached Python int table and
-    ///   warms the rayon thread pool.
-    /// - `warmup(texts, num_threads=0)`: runs a fast parallel learning pass over
-    ///   representative domain text(s) (`str`, `bytes`, or an iterable of them)
-    ///   without allocating output token buffers, populating the shared chunk
-    ///   tables so production calls start at full warm throughput (~3-5x faster).
+    /// - `warmup()` starts the threads and builds the table of Python ints.
+    /// - `warmup(texts)` also learns the words of typical texts (`str`, `bytes`,
+    ///   or an iterable of them; a few MB are plenty), so that the first real
+    ///   calls are as fast as later ones.
     ///
-    /// Returns the number of cached entries in the shared table.
+    /// Returns the number of learned entries.
     #[pyo3(signature = (texts = None, num_threads = 0))]
     fn warmup(
         &self,
@@ -13082,23 +13108,24 @@ impl Tokenizer {
         Ok(self.learned.len())
     }
 
-    /// Memory cap (MiB) of this tokenizer's shared learned-chunk cache: chunks
-    /// the vocabulary table can't answer are merged once and remembered here,
-    /// for every thread. Grows on demand from 512 KiB. 0 disables learning.
+    /// Most memory, in MiB, that this tokenizer may use to remember the words it
+    /// has seen (default: 128). It starts at 512 KiB and grows as needed; all
+    /// threads share it. Change it with `set_cache_limit_mb`.
     #[getter]
     fn cache_limit_mb(&self) -> usize {
         self.learned.limit_mib()
     }
 
+    /// Set `cache_limit_mb`. 0 turns remembering off; a larger limit helps when
+    /// a corpus has very many different words. Results are the same either way.
     fn set_cache_limit_mb(&self, mb: usize) {
         self.learned.set_limit_mib(mb);
         self.long_table.set_limit_mib(mb / 4);
         self.spill.set_limit((mb << 20) / 4);
     }
 
-    /// Entries in the shared chunk table: the vocabulary's single-token chunks
-    /// (seeded at load) plus every encoding learned since (approximate under
-    /// concurrency).
+    /// Number of words remembered so far, those of the vocabulary included
+    /// (approximate while other threads are encoding).
     #[getter]
     fn learned_entries(&self) -> usize {
         self.learned.len()
@@ -13124,9 +13151,11 @@ impl Tokenizer {
         Ok((cls, (self.source_path.clone(),)))
     }
 
-    /// Load by HuggingFace repo id (downloads `tokenizer.json`, or transparently
-    /// converts `tekken.json`, `tiktoken.model`, or legacy `vocab.json`+`merges.txt`
-    /// when a repo omits `tokenizer.json`). Requires `huggingface_hub`.
+    /// Load the tokenizer of a Hugging Face repo (needs `huggingface_hub`).
+    ///
+    /// Reads `tokenizer.json`, or converts `tekken.json`, `tiktoken.model` or
+    /// `vocab.json` + `merges.txt` if the repo has no such file. `warmup` may be
+    /// True or sample texts, see `warmup()`.
     #[staticmethod]
     #[pyo3(signature = (repo_id, revision = None, warmup = None))]
     fn from_pretrained(
@@ -13160,7 +13189,7 @@ impl Tokenizer {
         Ok(tk)
     }
 
-    /// Load a Mistral `tekken.json` tokenizer from a local path or HF repo id.
+    /// Load a Mistral `tekken.json`, from a local path or a Hugging Face repo.
     #[staticmethod]
     #[pyo3(signature = (source, revision = None, warmup = None))]
     fn from_tekken(
@@ -13180,8 +13209,11 @@ impl Tokenizer {
         Ok(tk)
     }
 
-    /// Load an OpenAI tiktoken encoding by name (e.g. "cl100k_base", "o200k_base").
-    /// Downloads the rank file and builds a tokenizer.json (cached).
+    /// Load an OpenAI encoding by its name ("o200k_base", "cl100k_base", "gpt2",
+    /// ...) or by the name of a model that uses it ("gpt-4o").
+    ///
+    /// The first call downloads OpenAI's file, checks its hash and keeps the
+    /// result in `~/.cache/tuetoken`. The `tiktoken` package is not needed.
     #[staticmethod]
     #[pyo3(signature = (name, warmup = None))]
     fn from_tiktoken(py: Python<'_>, name: &str, warmup: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
@@ -13194,6 +13226,8 @@ impl Tokenizer {
         Ok(tk)
     }
 
+    /// The token ids of a text. Special tokens in it are read as plain
+    /// characters.
     fn encode_ordinary<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyList> {
         let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
@@ -13276,10 +13310,11 @@ impl Tokenizer {
         self.whisper_sot_id = sot_id;
     }
 
-    /// Special-token-aware encode (WITHOUT the post-processor's BOS/EOS): split on
-    /// the registered added tokens (leftmost-longest, honouring lstrip/rstrip), BPE
-    /// each gap, splice the special ids — all in one Rust pass. Same ids as the
-    /// Python fragment loop, but no per-fragment Python↔Rust crossing.
+    /// Like `encode_ordinary`, but recognizes the special tokens registered with
+    /// this tokenizer, without adding any (BOS, EOS).
+    ///
+    /// `AutoTokenizer` registers the ones of its model and uses this method; a
+    /// `Tokenizer` on its own has none.
     fn encode_special<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyList> {
         if text.len() < Self::DETACH_MIN {
             return self.with_scratch(|s| {
@@ -13310,9 +13345,7 @@ impl Tokenizer {
         self.one_row_of(py, text, RowFrame { prefix: &prefix, suffix: &suffix, budget, trunc_left, mask: want_mask, early: false })
     }
 
-    /// Batch of `encode_special`, parallel over rayon (GIL released) — so the
-    /// AutoTokenizer's `__call__` on a list is one Rust pass instead of a Python
-    /// loop. `num_threads` 0 = all cores.
+    /// `encode_special` for many texts, in parallel (`num_threads=0`: all cores).
     #[pyo3(signature = (texts, num_threads = 0))]
     fn encode_special_batch<'py>(&self, py: Python<'py>, texts: &Bound<'py, PyAny>, num_threads: usize) -> PyResult<Bound<'py, PyList>> {
         let (seqs, _) = self.build_special_post_lists(py, texts, &[], &[], None, false, false, num_threads)?;
@@ -13377,11 +13410,9 @@ impl Tokenizer {
         )
     }
 
-    /// Buffer fast-path for the output side: ordinary-encode to a raw
-    /// native-endian uint32 byte buffer (one memcpy) instead of a Python list,
-    /// skipping the per-token `int` boxing that costs ~20% of `encode_ordinary`
-    /// on long inputs. Wrap with `numpy.frombuffer(buf, dtype=numpy.uint32)`.
-    /// The encode counterpart to `decode_array` (and matches C `encode_to_bytes`).
+    /// `encode_ordinary` as raw memory instead of a list: `bytes` of native
+    /// `uint32`, for `numpy.frombuffer(out, dtype=numpy.uint32)`. Saves making a
+    /// Python int per token. `decode_array` is the way back.
     fn encode_to_bytes<'py>(&self, py: Python<'py>, text: Text<'_>) -> Bound<'py, PyBytes> {
         let text: &str = &text;
         let toks = py.detach(|| self.encode_alone(text, false));
@@ -13405,8 +13436,7 @@ impl Tokenizer {
         py.detach(|| self.encode_one(text, Merge::Scan))
     }
 
-    /// Count tokens for one string without constructing a Python list or (on
-    /// long splittable documents) allocating an output token buffer.
+    /// `len(encode_ordinary(text))`, without building the list.
     fn count_tokens(&self, py: Python<'_>, text: Text<'_>) -> usize {
         let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
@@ -13415,8 +13445,7 @@ impl Tokenizer {
         py.detach(|| self.count_alone(text, false))
     }
 
-    /// Count tokens for one string with registered added/special tokens (without
-    /// post-processor BOS/EOS or Python list allocation).
+    /// `len(encode_special(text))`, without building the list.
     fn count_special_tokens(&self, py: Python<'_>, text: Text<'_>) -> usize {
         let text: &str = &text;
         if text.len() < Self::DETACH_MIN {
@@ -13425,8 +13454,7 @@ impl Tokenizer {
         py.detach(|| self.count_alone(text, true))
     }
 
-    /// Parallel token counts with registered added/special tokens (zero output
-    /// token buffer allocation on FastBatch; GIL released).
+    /// `count_special_tokens` for many texts, in parallel.
     #[pyo3(signature = (texts, num_threads = 0))]
     fn count_special_tokens_batch(
         &self,
@@ -13456,6 +13484,7 @@ impl Tokenizer {
                 };
             }
         }
+        no_single_text(texts)?;
         let texts: Vec<PyText> = texts.extract()?;
         let wide = wide_texts(py, &texts, num_threads)?;
         let views = text_views(&texts, &wide);
@@ -13470,10 +13499,10 @@ impl Tokenizer {
         }))
     }
 
-    /// Zero-copy mmap file tokenization: maps `path` straight from the OS page
-    /// cache (with `MADV_SEQUENTIAL` on Linux/macOS, falling back to `fs::read`
-    /// for pipes/non-regular files) and tokenizes in parallel with the GIL
-    /// released into `{"data": np.ndarray (uint32/uint16), "offsets": np.ndarray (int64)}`.
+    /// Encode a UTF-8 file in parallel, without reading it into Python first.
+    ///
+    /// With `separator` the file is split into documents on it. Returns the same
+    /// dict of NumPy arrays as `encode_ordinary_to_buffer`.
     #[pyo3(signature = (path, num_threads = 0, separator = None, dtype = None))]
     fn encode_file_to_buffer<'py>(
         &self,
@@ -13532,9 +13561,8 @@ impl Tokenizer {
         flat_dict(py, "encode_file_to_buffer", data, &counts)
     }
 
-    /// Zero-copy mmap file token counting with zero output token buffer
-    /// allocation. Returns `int` when `separator is None`, or `list[int]` (one
-    /// count per separated document) when `separator` is given.
+    /// Count the tokens of a UTF-8 file: one int, or with `separator` a list with
+    /// the count of every document.
     #[pyo3(signature = (path, num_threads = 0, separator = None))]
     fn count_tokens_file(
         &self,
@@ -13560,10 +13588,11 @@ impl Tokenizer {
         }
     }
 
-    /// Truncate `text` to at most `max_tokens` tokens without constructing a
-    /// Python `list[int]`. Returns `text` unchanged when it already fits within
-    /// `max_tokens`. `side` is `"right"` (keep prefix, default) or `"left"`
-    /// (keep suffix); `special=True` recognizes registered special tokens.
+    /// Cut a text to at most `max_tokens` tokens and return what is left of it.
+    ///
+    /// `side` says where to cut: "right" keeps the beginning, "left" the end. Only
+    /// about as much text as is kept gets encoded, however long the rest is.
+    /// `special=True` recognizes registered special tokens (`encode_special`).
     #[pyo3(signature = (text, max_tokens, side = "right", special = false))]
     fn truncate<'py>(
         &self,
@@ -13691,10 +13720,9 @@ impl Tokenizer {
         }))
     }
 
-    /// Split `text` into consecutive text chunks of at most `max_tokens` tokens
-    /// each (with `overlap` shared tokens between adjacent chunks) directly in
-    /// Rust without Python `list[int]` boxing. Ideal for RAG and long-context
-    /// windowing.
+    /// Split a text into pieces of at most `max_tokens` tokens, for example for
+    /// retrieval. Neighbouring pieces share `overlap` tokens. `special=True`
+    /// recognizes registered special tokens (`encode_special`).
     #[pyo3(signature = (text, max_tokens, overlap = 0, special = false))]
     fn chunk_text<'py>(
         &self,
@@ -13788,10 +13816,11 @@ impl Tokenizer {
         }))
     }
 
-    /// Encode and return, for each token, its byte span `(start, end)` in `text`
-    /// — for highlighting, NER alignment, char-level truncation. Returns
-    /// `(ids, offsets)`. ByteLevel models only (byte_fallback/SentencePiece
-    /// transform the text so byte offsets wouldn't map back; raises for those).
+    /// Encode, and say where each token is in the text: `(ids, offsets)`.
+    ///
+    /// An offset is `(start, end)` in bytes of the UTF-8 text. SentencePiece
+    /// models (Llama 2, Mistral 7B, Gemma) change the text before they split it,
+    /// so they raise a ValueError here.
     fn encode_with_offsets<'py>(
         &self,
         py: Python<'py>,
@@ -13898,11 +13927,8 @@ impl Tokenizer {
         PyTuple::new(py, [ids_list.into_any(), spans_py.into_any()])
     }
 
-    /// Zero-Python-object byte-offset encoding: returns a dict with zero-copy
-    /// numpy arrays `{"input_ids": uint32[N], "offsets": int64[N, 2]}` where
-    /// `offsets[i] = [start_byte, end_byte]` in `text`. Avoids per-token Python
-    /// tuple & int allocation (50x faster than `encode_with_offsets` on 1 MB+).
-    /// ByteLevel models only (same preconditions as `encode_with_offsets`).
+    /// `encode_with_offsets` as NumPy arrays, much faster for long texts:
+    /// `{"input_ids": uint32 [n], "offsets": int64 [n, 2]}`.
     fn encode_with_offsets_buffer<'py>(
         &self,
         py: Python<'py>,
@@ -14076,6 +14102,11 @@ impl Tokenizer {
         Ok(d)
     }
 
+    /// `encode_ordinary` for many texts (`str` or UTF-8 `bytes`), in parallel:
+    /// one list of ids for each. `num_threads=0` uses all cores.
+    ///
+    /// For a whole corpus, `encode_ordinary_to_buffer` is faster still: it
+    /// returns one array instead of a Python int per token.
     #[pyo3(signature = (texts, num_threads = 0))]
     fn encode_ordinary_batch<'py>(
         &self,
@@ -14119,6 +14150,7 @@ impl Tokenizer {
                 return Ok(self.chunks_to_pylists(py, &chunks, num_threads));
             }
         }
+        no_single_text(texts)?;
         let texts: Vec<TextArg> = texts.extract()?;
         let stream_wide = self.stream_wide_ok(None);
         let wide = if stream_wide { WideCopies::default() } else { wide_args(py, &texts, num_threads)? };
@@ -14132,7 +14164,10 @@ impl Tokenizer {
     }
 
 
-    /// Token counts for many texts, in parallel (no Python list of ids built).
+    /// `count_tokens` for many texts (`str` or UTF-8 `bytes`), in parallel.
+    ///
+    /// With `separator` (`bytes`) every text is first split into documents on it,
+    /// as `text.split(separator)` would, and each document gets its own count.
     #[pyo3(signature = (texts, num_threads = 0, separator = None))]
     fn count_tokens_batch(&self, py: Python<'_>, texts: &Bound<'_, PyAny>, num_threads: usize, separator: Option<Vec<u8>>) -> PyResult<Vec<usize>> {
         if separator.is_none() {
@@ -14157,6 +14192,7 @@ impl Tokenizer {
                 }
             }
         }
+        no_single_text(texts)?;
         let texts: Vec<TextArg> = texts.extract()?;
         let stream_wide = self.stream_wide_ok(separator.as_deref());
         let wide = if stream_wide { WideCopies::default() } else { wide_args(py, &texts, num_threads)? };
@@ -14168,15 +14204,12 @@ impl Tokenizer {
         }
     }
 
-    /// Training-loader helper: encode `texts` and return a fixed-width, padded
-    /// batch as numpy arrays. Encoding runs in parallel without the GIL; the
-    /// padded buffers are built in Rust and handed to numpy in one copy.
+    /// Encode texts into one padded batch of NumPy arrays, for training.
     ///
-    /// `max_length` sets the column width: longer sequences are truncated, shorter
-    /// ones padded with `pad_id`. If `max_length` is None the width is the longest
-    /// sequence in the batch (dynamic padding). Returns a dict with
-    /// `input_ids` (uint32, shape [rows, width]) and `attention_mask`
-    /// (uint8, 1 = real token, 0 = pad).
+    /// Rows are `max_length` ids wide: longer texts are cut, shorter ones filled
+    /// up with `pad_id`. Without `max_length` the longest text sets the width.
+    /// Returns `{"input_ids": uint32 [rows, width], "attention_mask": uint8}`,
+    /// with 1 in the mask for tokens and 0 for padding.
     #[pyo3(signature = (texts, max_length = None, pad_id = 0, num_threads = 0))]
     fn encode_batch<'py>(
         &self,
@@ -14276,6 +14309,7 @@ impl Tokenizer {
                     } else if self.stream_wide_ok(None) {
                         // long documents are cut into tasks
                         drop(batch);
+                        no_single_text(texts)?;
                         let texts: Vec<TextArg> = texts.extract()?;
                         let res = py.detach(|| self.encode_batch_sep_t::<u32>(&texts, &WideCopies::default(), true, num_threads, true, None));
                         match res {
@@ -14296,6 +14330,7 @@ impl Tokenizer {
         let chunks: Vec<(Vec<u32>, Vec<usize>)> = if let Some(c) = fast_chunks {
             c
         } else {
+            no_single_text(texts)?;
             let texts: Vec<PyText> = texts.extract()?;
             let wide = wide_texts(py, &texts, num_threads)?;
             let seqs: Vec<Vec<u32>> = py.detach(|| {
@@ -14344,16 +14379,15 @@ impl Tokenizer {
         to_dict(ids_flat, mask_flat, rows, width)
     }
 
-    /// Bulk-corpus fast path: encode `texts` in parallel and return ALL token ids
-    /// as ONE flat `uint32` numpy array plus an `int64` offsets array (length
-    /// rows+1), so document `i`'s tokens are `data[offsets[i]:offsets[i+1]]`.
+    /// Encode texts (`str` or UTF-8 `bytes`) into one flat NumPy array, in
+    /// parallel. The fastest way through a whole corpus: no Python object is made
+    /// per token, and NumPy gets the array without a copy.
     ///
-    /// Unlike `encode_ordinary_batch` (which builds a Python `list[int]` per doc,
-    /// boxing every token into a PyInt) this never crosses the Python-object
-    /// boundary per token — the ids go straight into a contiguous buffer, handed
-    /// to numpy in a single copy. This is the right path for tokenizing a whole
-    /// corpus offline (data prep), where per-token boxing otherwise dominates.
-    /// Ragged (no padding), so no wasted work on uneven document lengths.
+    /// Returns `{"data": ids, "offsets": int64 [documents + 1]}`; the ids of
+    /// document `i` are `data[offsets[i]:offsets[i + 1]]`. Ids are `uint32`, or
+    /// with `dtype="uint16"` half as large, for vocabularies of up to 65,536 ids.
+    /// With `separator` (`bytes`) every text is first split into documents on it,
+    /// as `text.split(separator)` would.
     #[pyo3(signature = (texts, num_threads = 0, separator = None, dtype = None))]
     fn encode_ordinary_to_buffer<'py>(
         &self,
@@ -14574,9 +14608,11 @@ impl Tokenizer {
     /// Rows of one or two texts each, as a post-processor makes them: the ids
     /// `parts[0]`, the first text, `parts[1]`, the second one, `parts[2]`; `kinds`
     /// are the type ids of all of them in this order, one for each text. With
-    /// `budget` the two texts keep so many tokens together: the longer one loses
-    /// tokens first, at its start if `trunc_left`. `pad` is `(id, width, left)`:
-    /// fill rows up to `width`, or if that is 0 to the longest one. Returns
+    /// `budget` the two texts keep so many tokens together: only the longer one is
+    /// cut (at its start if `trunc_left`), unless both have more than half of
+    /// them; then each keeps half, and the longer one the odd token, as in Hugging
+    /// Face's tokenizers. `pad` is `(id, width, left)`: fill rows up to `width`,
+    /// or if that is 0 to the longest one. Returns
     /// ids, attention mask and type ids (the latter two if wanted) as lists, or
     /// as int64 arrays with `matrix`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -14607,13 +14643,29 @@ impl Tokenizer {
         }
         let mut rows = PairRows { first, second, parts: [&parts.0, &parts.1, &parts.2], kinds: &kinds, pad: (0, 0, false) };
         if let Some(most) = budget {
+            let mut first_longer: Vec<bool> = rows.first.iter().zip(&rows.second).map(|(a, b)| a.len() > b.len()).collect();
+            if most % 2 == 1 {
+                // which one gets the odd token? Of long texts only the start or end was encoded: count them
+                let long = |r: &usize| rows.first[*r].len() >= most && rows.second[*r].len() >= most;
+                let open: Vec<usize> = (0..first_longer.len()).filter(long).collect();
+                if let (false, Some(seconds)) = (open.is_empty(), seconds) {
+                    let count = |texts: &Bound<'py, PyAny>| {
+                        let some = open.iter().map(|&r| texts.get_item(r)).collect::<PyResult<Vec<_>>>()?;
+                        self.count_special_tokens_batch(py, PyList::new(py, some)?.as_any(), num_threads)
+                    };
+                    for ((&r, x), y) in open.iter().zip(count(firsts)?).zip(count(seconds)?) {
+                        first_longer[r] = x > y;
+                    }
+                }
+            }
             let keep = |t: &[u32], n: usize| if trunc_left { t.len() - n..t.len() } else { 0..n };
-            for (a, b) in rows.first.iter_mut().zip(&mut rows.second) {
+            for ((a, b), longer) in rows.first.iter_mut().zip(&mut rows.second).zip(first_longer) {
                 let (x, y) = (a.len(), b.len());
                 if x + y > most {
-                    // as if the longer one lost a token at a time (the first if both are as long)
-                    *a = &a[keep(a, x.min(most.saturating_sub(y).max(most / 2)))];
-                    *b = &b[keep(b, y.min(most.saturating_sub(x).max(most - most / 2)))];
+                    let (small, large) = (most / 2, most - most / 2);
+                    let (half_a, half_b) = if longer { (large, small) } else { (small, large) };
+                    *a = &a[keep(a, x.min(most.saturating_sub(y).max(half_a)))];
+                    *b = &b[keep(b, y.min(most.saturating_sub(x).max(half_b)))];
                 }
             }
         }
@@ -14688,9 +14740,8 @@ impl Tokenizer {
         }
     }
 
-    /// Decode many token sequences, in parallel for large batches or in a single
-    /// reused byte buffer for small batches. Supports `skip_special_tokens` and
-    /// Whisper timestamp decoding directly in Rust (zero Python per-token loops).
+    /// `decode` for many sequences, in parallel: a list of lists of ids, or a
+    /// two-dimensional integer array or CPU tensor. Same options as `decode`.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (sequences, num_threads = 0, skip_special_tokens = false, decode_with_timestamps = false, time_precision = 0.02, segment_size = 1500))]
     fn decode_batch<'py>(
@@ -14995,6 +15046,13 @@ impl Tokenizer {
         }
     }
 
+    /// The text of token ids: a list, a one-dimensional integer array or a CPU
+    /// tensor.
+    ///
+    /// Ids that the vocabulary does not have are left out, and bytes that are not
+    /// valid UTF-8 (half a character) become U+FFFD. `skip_special_tokens` leaves
+    /// out the special tokens registered by `AutoTokenizer`. The other options
+    /// are for Whisper models: write timestamp tokens as `<|1.20|>`.
     #[pyo3(signature = (tokens, skip_special_tokens = false, decode_with_timestamps = false, time_precision = 0.02, segment_size = 1500))]
     fn decode<'py>(
         &self,
@@ -15165,10 +15223,8 @@ impl Tokenizer {
         }))
     }
 
-    /// Buffer fast-path: decode from a contiguous uint32 buffer (numpy uint32
-    /// array, array.array('I'), torch CPU int tensor exposing the buffer
-    /// protocol) without unboxing a Python list element-by-element. The decode
-    /// counterpart to `encode_to_numpy` for ML pipelines that hold token arrays.
+    /// Decode a contiguous `uint32` buffer (a NumPy array, `array.array("I")`).
+    /// `decode` takes these too; this one accepts nothing else.
     fn decode_array<'py>(
         &self,
         py: Python<'py>,
@@ -15186,10 +15242,7 @@ impl Tokenizer {
         }))
     }
 
-    /// Create an incremental UTF-8-aware streaming decoder (`.step(id)`,
-    /// `.step_many(ids)`, `.flush()`, `.reset()`). Holds incomplete trailing
-    /// multi-byte UTF-8 sequences across tokens so split emojis and CJK never
-    /// emit spurious `\u{FFFD}` mid-stream.
+    /// A `DecodeStream`: decodes ids one by one while a model generates them.
     #[pyo3(signature = (skip_special_tokens = false))]
     fn decode_stream(slf: Bound<'_, Self>, skip_special_tokens: bool) -> DecodeStream {
         let _ = slf.borrow().decode_table();
@@ -15201,14 +15254,22 @@ impl Tokenizer {
         }
     }
 
+    /// Size of the vocabulary, special tokens included.
     #[getter]
     fn n_vocab(&self) -> usize {
         self.vocab_size
     }
 }
 
-/// Incremental UTF-8-aware streaming token decoder created by
-/// `Tokenizer.decode_stream()` or `AutoTokenizer.decode_stream()`.
+/// Decodes ids one by one, as a model generates them.
+///
+///     stream = tok.decode_stream()
+///     for token_id in generated:
+///         print(stream.step(token_id), end="", flush=True)
+///     print(stream.flush())
+///
+/// A character whose bytes are spread over several tokens (emoji, Chinese) is
+/// held back until it is complete, so nothing has to be taken back later.
 #[pyclass]
 pub struct DecodeStream {
     tok: Py<Tokenizer>,
